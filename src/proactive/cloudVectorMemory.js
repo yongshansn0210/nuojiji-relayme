@@ -5,8 +5,22 @@
 const EMBED_MODEL = '@cf/baai/bge-m3';
 const RERANK_MODEL = '@cf/baai/bge-reranker-base';
 const DEFAULT_TOP_K = 15;
-const CANDIDATE_POOL = 36;
+const CANDIDATE_POOL = 24;
 const MAX_RETURN_CHARS = 7500;
+const EMBED_TIMEOUT_MS = 8000;
+const RERANK_TIMEOUT_MS = 6500;
+const RERANK_QUERY_MAX_CHARS = 400;
+const RERANK_CONTEXT_MAX_CHARS = 450;
+
+function withTimeout(promise, ms, label = 'op') {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} timeout after ${ms}ms`)), ms);
+        }),
+    ]).finally(() => clearTimeout(timer));
+}
 
 function normalizeVec(arr) {
     let sum = 0;
@@ -59,9 +73,7 @@ function bigramBoost(qBigrams, text) {
     return Math.min(0.12, (hits / Math.min(qBigrams.size, 20)) * 0.12);
 }
 
-function isTooSimilar(aText, bText) {
-    const aSet = extractBigrams(aText);
-    const bSet = extractBigrams(bText);
+function isTooSimilarSets(aSet, bSet) {
     if (!aSet.size || !bSet.size) return false;
     let inter = 0;
     for (const x of aSet) if (bSet.has(x)) inter++;
@@ -72,7 +84,11 @@ function isTooSimilar(aText, bText) {
 export async function embedTexts(env, texts) {
     if (!env?.AI || !Array.isArray(texts) || texts.length === 0) return [];
     const cleaned = texts.map((t) => String(t || '').trim().slice(0, 2000) || '.');
-    const res = await env.AI.run(EMBED_MODEL, { text: cleaned });
+    const res = await withTimeout(
+        env.AI.run(EMBED_MODEL, { text: cleaned }),
+        EMBED_TIMEOUT_MS,
+        'embed'
+    );
     const list = res?.data || [];
     return list.map((v) => normalizeVec(v));
 }
@@ -100,18 +116,25 @@ export async function searchCloudVectors(env, charId, recentMessages, topK = DEF
 }
 
 export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAULT_TOP_K, rawMode = false) {
-    if (!env?.DB || !env?.AI || !charId || !query) return rawMode ? { reranked: false, hits: [] } : '';
+    const t0 = Date.now();
+    if (!env?.DB || !env?.AI || !charId || !query) {
+        return rawMode ? { reranked: false, rerankError: null, elapsedMs: 0, hits: [] } : '';
+    }
     try {
         const rowsRes = await env.DB
             .prepare('SELECT id, text, vec, ts, source FROM vec_memories WHERE char_id = ?')
             .bind(String(charId))
             .all();
         const rows = rowsRes?.results || [];
-        if (rows.length === 0) return rawMode ? { reranked: false, hits: [] } : '';
+        if (rows.length === 0) {
+            return rawMode ? { reranked: false, rerankError: null, elapsedMs: Date.now() - t0, hits: [] } : '';
+        }
 
         // Stage 1: BGE-M3 cosine + Chinese bigram coarse recall
         const [qVec] = await embedTexts(env, [query]);
-        if (!qVec) return rawMode ? { reranked: false, hits: [] } : '';
+        if (!qVec) {
+            return rawMode ? { reranked: false, rerankError: 'empty_query_vec', elapsedMs: Date.now() - t0, hits: [] } : '';
+        }
         const qBigrams = extractBigrams(query);
 
         const scored = [];
@@ -124,19 +147,27 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
             }
         }
         scored.sort((a, b) => b.score - a.score);
-        const poolSize = Math.max(CANDIDATE_POOL, topK * 2);
+        const safeTopK = Math.max(1, Number(topK) || DEFAULT_TOP_K);
+        const poolSize = Math.min(CANDIDATE_POOL, Math.max(safeTopK + 9, 16));
         const candidates = scored.slice(0, poolSize);
-        if (candidates.length === 0) return rawMode ? { reranked: false, hits: [] } : '';
+        if (candidates.length === 0) {
+            return rawMode ? { reranked: false, rerankError: null, elapsedMs: Date.now() - t0, hits: [] } : '';
+        }
 
-        // Stage 2: Cross-Encoder Reranking (@cf/baai/bge-reranker-base)
+        // Stage 2: Cross-Encoder Reranking (@cf/baai/bge-reranker-base) with hard timeout fallback
         let ordered = candidates;
         let reranked = false;
+        let rerankError = null;
         try {
-            const rr = await env.AI.run(RERANK_MODEL, {
-                query: String(query).slice(0, 600),
-                contexts: candidates.map((c) => ({ text: c.text.slice(0, 900) })),
-                top_k: candidates.length,
-            });
+            const rr = await withTimeout(
+                env.AI.run(RERANK_MODEL, {
+                    query: String(query).slice(0, RERANK_QUERY_MAX_CHARS),
+                    contexts: candidates.map((c) => ({ text: c.text.slice(0, RERANK_CONTEXT_MAX_CHARS) })),
+                    top_k: candidates.length,
+                }),
+                RERANK_TIMEOUT_MS,
+                'rerank'
+            );
             const list = Array.isArray(rr?.response) ? rr.response : (Array.isArray(rr) ? rr : []);
             if (list.length > 0) {
                 const mapped = [];
@@ -145,7 +176,6 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
                     if (!Number.isInteger(idx) || idx < 0 || idx >= candidates.length) continue;
                     const rrScore = Number(item?.score) || 0;
                     const base = candidates[idx];
-                    // Blend reranker score (dominant) with tiny coarse tie-breaker
                     mapped.push({ ...base, rerankScore: rrScore, score: rrScore });
                 }
                 if (mapped.length > 0) {
@@ -155,18 +185,24 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
                 }
             }
         } catch (rrErr) {
-            console.warn('[cloudVec] reranker fallback to coarse:', rrErr?.message || rrErr);
+            rerankError = String(rrErr?.message || rrErr);
+            console.warn('[cloudVec] reranker fallback to coarse:', rerankError);
         }
 
-        // Deduplicate overlapping adjacent dialogue windows so all topK hits are distinct moments
+        // Deduplicate overlapping adjacent dialogue windows (precompute bigrams once)
         const picks = [];
+        const pickSets = [];
         for (const c of ordered) {
-            if (picks.length >= Math.max(1, topK)) break;
-            if (picks.some((p) => isTooSimilar(p.text, c.text))) continue;
+            if (picks.length >= safeTopK) break;
+            const cSet = extractBigrams(c.text);
+            if (pickSets.some((pSet) => isTooSimilarSets(pSet, cSet))) continue;
             picks.push(c);
+            pickSets.push(cSet);
         }
 
-        if (rawMode) return { reranked, hits: picks };
+        if (rawMode) {
+            return { reranked, rerankError, elapsedMs: Date.now() - t0, hits: picks };
+        }
         if (picks.length === 0) return '';
 
         let used = 0;
@@ -179,10 +215,11 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
             lines.push(`- ${entry}`);
             used += entry.length;
         }
-        return `\n[Relevant Cloud Vector Memory — reranked top ${lines.length} recalled from past chat history]\n${lines.join('\n')}\n`;
+        return `\n[Relevant Cloud Vector Memory — ${reranked ? 'reranked' : 'coarse'} top ${lines.length} recalled from past chat history]\n${lines.join('\n')}\n`;
     } catch (e) {
-        console.warn('[cloudVec] search failed:', e?.message || e);
-        return rawMode ? { reranked: false, hits: [] } : '';
+        const msg = String(e?.message || e);
+        console.warn('[cloudVec] search failed:', msg);
+        return rawMode ? { reranked: false, rerankError: msg, elapsedMs: Date.now() - t0, hits: [] } : '';
     }
 }
 
