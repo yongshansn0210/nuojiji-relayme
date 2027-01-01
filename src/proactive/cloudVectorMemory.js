@@ -1,9 +1,12 @@
-// Silent built-in Cloudflare Workers AI (@cf/baai/bge-m3) + D1 vector memory engine.
-// Automatically injects relevant past memories into {{MEMORY_CONTEXT}} during cloud proactive
-// messages & chat bridges — zero MCP configuration required in Nuojiji!
+// Silent built-in Cloudflare Workers AI (@cf/baai/bge-m3 + @cf/baai/bge-reranker-base) + D1 vector memory engine.
+// Stage 1: BGE-M3 cosine + Chinese bigram hybrid recall -> top 36 candidates
+// Stage 2: BGE-Reranker-Base cross-encoder reranking + overlap dedup -> top 15 distinct memories!
 
 const EMBED_MODEL = '@cf/baai/bge-m3';
-const MAX_RETURN_CHARS = 2800;
+const RERANK_MODEL = '@cf/baai/bge-reranker-base';
+const DEFAULT_TOP_K = 15;
+const CANDIDATE_POOL = 36;
+const MAX_RETURN_CHARS = 7500;
 
 function normalizeVec(arr) {
     let sum = 0;
@@ -15,7 +18,6 @@ function normalizeVec(arr) {
 }
 
 function packFloat16Base64(vec) {
-    // Store normalized vector as compact Int16 (-32767..32767) base64 -> ~2KB per 1024-dim memory!
     const i16 = new Int16Array(vec.length);
     for (let i = 0; i < vec.length; i++) {
         const v = Math.max(-1, Math.min(1, vec[i]));
@@ -57,6 +59,16 @@ function bigramBoost(qBigrams, text) {
     return Math.min(0.12, (hits / Math.min(qBigrams.size, 20)) * 0.12);
 }
 
+function isTooSimilar(aText, bText) {
+    const aSet = extractBigrams(aText);
+    const bSet = extractBigrams(bText);
+    if (!aSet.size || !bSet.size) return false;
+    let inter = 0;
+    for (const x of aSet) if (bSet.has(x)) inter++;
+    const overlap = inter / Math.min(aSet.size, bSet.size);
+    return overlap > 0.55;
+}
+
 export async function embedTexts(env, texts) {
     if (!env?.AI || !Array.isArray(texts) || texts.length === 0) return [];
     const cleaned = texts.map((t) => String(t || '').trim().slice(0, 2000) || '.');
@@ -80,39 +92,81 @@ function buildSearchQuery(recentMessages) {
     return combined.slice(0, 1200);
 }
 
-export async function searchCloudVectors(env, charId, recentMessages, topK = 6) {
+export async function searchCloudVectors(env, charId, recentMessages, topK = DEFAULT_TOP_K) {
     if (!env?.DB || !env?.AI || !charId) return '';
     const query = buildSearchQuery(recentMessages);
     if (!query) return '';
     return searchCloudVectorsByQuery(env, String(charId), query, topK);
 }
 
-export async function searchCloudVectorsByQuery(env, charId, query, topK = 6, rawMode = false) {
-    if (!env?.DB || !env?.AI || !charId || !query) return rawMode ? [] : '';
+export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAULT_TOP_K, rawMode = false) {
+    if (!env?.DB || !env?.AI || !charId || !query) return rawMode ? { reranked: false, hits: [] } : '';
     try {
         const rowsRes = await env.DB
             .prepare('SELECT id, text, vec, ts, source FROM vec_memories WHERE char_id = ?')
             .bind(String(charId))
             .all();
         const rows = rowsRes?.results || [];
-        if (rows.length === 0) return rawMode ? [] : '';
+        if (rows.length === 0) return rawMode ? { reranked: false, hits: [] } : '';
 
+        // Stage 1: BGE-M3 cosine + Chinese bigram coarse recall
         const [qVec] = await embedTexts(env, [query]);
-        if (!qVec) return rawMode ? [] : '';
+        if (!qVec) return rawMode ? { reranked: false, hits: [] } : '';
         const qBigrams = extractBigrams(query);
 
         const scored = [];
         for (const r of rows) {
             if (!r.vec || !r.text) continue;
             const sim = dotPackedBase64(qVec, r.vec);
-            const score = sim + bigramBoost(qBigrams, r.text);
-            if (score >= 0.34) {
-                scored.push({ id: r.id, text: r.text, ts: Number(r.ts) || 0, source: r.source, score, sim });
+            const coarse = sim + bigramBoost(qBigrams, r.text);
+            if (coarse >= 0.30) {
+                scored.push({ id: r.id, text: r.text, ts: Number(r.ts) || 0, source: r.source, score: coarse, sim });
             }
         }
         scored.sort((a, b) => b.score - a.score);
-        const picks = scored.slice(0, Math.max(1, topK));
-        if (rawMode) return picks;
+        const poolSize = Math.max(CANDIDATE_POOL, topK * 2);
+        const candidates = scored.slice(0, poolSize);
+        if (candidates.length === 0) return rawMode ? { reranked: false, hits: [] } : '';
+
+        // Stage 2: Cross-Encoder Reranking (@cf/baai/bge-reranker-base)
+        let ordered = candidates;
+        let reranked = false;
+        try {
+            const rr = await env.AI.run(RERANK_MODEL, {
+                query: String(query).slice(0, 600),
+                contexts: candidates.map((c) => ({ text: c.text.slice(0, 900) })),
+                top_k: candidates.length,
+            });
+            const list = Array.isArray(rr?.response) ? rr.response : (Array.isArray(rr) ? rr : []);
+            if (list.length > 0) {
+                const mapped = [];
+                for (const item of list) {
+                    const idx = Number(item?.id);
+                    if (!Number.isInteger(idx) || idx < 0 || idx >= candidates.length) continue;
+                    const rrScore = Number(item?.score) || 0;
+                    const base = candidates[idx];
+                    // Blend reranker score (dominant) with tiny coarse tie-breaker
+                    mapped.push({ ...base, rerankScore: rrScore, score: rrScore });
+                }
+                if (mapped.length > 0) {
+                    mapped.sort((a, b) => b.rerankScore - a.rerankScore);
+                    ordered = mapped;
+                    reranked = true;
+                }
+            }
+        } catch (rrErr) {
+            console.warn('[cloudVec] reranker fallback to coarse:', rrErr?.message || rrErr);
+        }
+
+        // Deduplicate overlapping adjacent dialogue windows so all topK hits are distinct moments
+        const picks = [];
+        for (const c of ordered) {
+            if (picks.length >= Math.max(1, topK)) break;
+            if (picks.some((p) => isTooSimilar(p.text, c.text))) continue;
+            picks.push(c);
+        }
+
+        if (rawMode) return { reranked, hits: picks };
         if (picks.length === 0) return '';
 
         let used = 0;
@@ -125,10 +179,10 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = 6, ra
             lines.push(`- ${entry}`);
             used += entry.length;
         }
-        return `\n[Relevant Cloud Vector Memory — recalled from your past chat history with the user]\n${lines.join('\n')}\n`;
+        return `\n[Relevant Cloud Vector Memory — reranked top ${lines.length} recalled from past chat history]\n${lines.join('\n')}\n`;
     } catch (e) {
         console.warn('[cloudVec] search failed:', e?.message || e);
-        return rawMode ? [] : '';
+        return rawMode ? { reranked: false, hits: [] } : '';
     }
 }
 
@@ -165,7 +219,6 @@ export async function upsertVectorChunks(env, charId, chunks) {
 
 export async function archiveEvictedMessages(env, charId, evicted) {
     if (!env?.DB || !env?.AI || !charId || !Array.isArray(evicted) || evicted.length === 0) return;
-    // Group evicted messages into ~6-message dialogue snippets
     const chunks = [];
     const STEP = 6;
     for (let i = 0; i < evicted.length; i += STEP) {
@@ -180,7 +233,6 @@ export async function archiveEvictedMessages(env, charId, evicted) {
         if (lines.length === 0) continue;
         const ts = Number(group[group.length - 1]?.timestamp) || Date.now();
         const text = lines.join('\n').slice(0, 1200);
-        // Deterministic ID based on charId + ts + first chars to avoid duplicates
         const id = `auto_${String(charId).slice(0, 12)}_${ts}_${text.length}`;
         chunks.push({ id, text, ts, source: 'auto_evict' });
     }

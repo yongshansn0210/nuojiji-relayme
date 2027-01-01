@@ -426,7 +426,7 @@ export class ChannelBridgeCore {
             let memory = '';
             try { memory = await buildMemoryContext(rec.mcpContextServers, window, { userId: rec.userId, characterId: rec.charId }); } catch { /* 无记忆 MCP */ }
             try {
-                const cloudMem = await searchCloudVectors(this.env, rec.charId, window, 6);
+                const cloudMem = await searchCloudVectors(this.env, rec.charId, window, 15);
                 if (cloudMem) memory = memory ? `${memory}\n${cloudMem}` : cloudMem;
             } catch { /* ignore */ }
             // 🎲 隨機槽：每次生成各抽一段，抽中哪段寫進對話記錄，App 拉回時把心聲美化切到同一套

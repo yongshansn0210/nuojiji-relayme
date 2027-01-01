@@ -96,8 +96,8 @@ async function handleVecApi(request, env, pathname) {
         if (!body?.charId || !body?.query) {
             return jsonResp({ ok: false, error: 'charId and query required' }, 400);
         }
-        const hits = await searchCloudVectorsByQuery(env, String(body.charId), String(body.query), Number(body.topK) || 5, true);
-        return jsonResp({ ok: true, hits });
+        const out = await searchCloudVectorsByQuery(env, String(body.charId), String(body.query), Number(body.topK) || 15, true);
+        return jsonResp({ ok: true, ...out });
     }
 
     if (request.method === 'POST' && pathname === '/api/vec/seed-window') {

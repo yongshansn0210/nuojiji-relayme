@@ -286,7 +286,7 @@ export async function runProactiveTick(env) {
                 console.warn('[proactive] memory context failed:', e?.message);
             }
             try {
-                const cloudMem = await searchCloudVectors(env, rec.charId, rec.recentMessages, 6);
+                const cloudMem = await searchCloudVectors(env, rec.charId, rec.recentMessages, 15);
                 if (cloudMem) memory = memory ? `${memory}\n${cloudMem}` : cloudMem;
             } catch (e) {
                 console.warn('[proactive] cloud vector memory failed:', e?.message);
