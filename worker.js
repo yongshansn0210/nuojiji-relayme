@@ -1,35 +1,94 @@
-// Cloudflare Workers 入口。
-// 部署：wrangler deploy（需在 wrangler.toml 绑定 KV namespace "OUTBOX"，
-//      并 `wrangler secret put RELAY_SECRET` / VAPID_* 等）。
+// Cloudflare Workers 入口（D1 零 KV 改造版）。
+// 使用 Cloudflare D1（免费版 100,000 次写入/天 + 5,000,000 次读取/天）完全替代 KV，
+// 100% 兼容糯叽机 App 的全部云端中继接口，并附带轻量 /api/unread-summary 供手机小仓鼠通知插件轮询。
 
 import { createApp } from './src/app.js';
+import { createD1KvAdapter } from './src/store/d1KvAdapter.js';
 import { runProactiveTick, shouldRunTickNow } from './src/proactive/tick.js';
 import { runMomentsTick } from './src/moments/momentsTick.js';
 import { runJobsTick } from './src/jobs/jobsTick.js';
 
-// 微信橋接的 Durable Object 類（wrangler.toml 的 [[durable_objects.bindings]] 指向它）
+// 微信桥接的 Durable Object 类
 export { WechatBridge } from './src/wechat/wechatDO.js';
 
 const app = createApp();
 
+function withD1Outbox(env) {
+    if (env && !env.OUTBOX && env.DB) {
+        return { ...env, OUTBOX: createD1KvAdapter(env.DB) };
+    }
+    return env;
+}
+
+async function handleUnreadSummary(request, env) {
+    const secret = env?.RELAY_SECRET || '';
+    const auth = request.headers.get('authorization') || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (request.headers.get('x-relay-secret') || '').trim();
+    if (!secret || token !== secret) {
+        return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+        });
+    }
+    if (!env?.DB) {
+        return new Response(JSON.stringify({ ok: false, error: 'no-db' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+        });
+    }
+    const now = Date.now();
+    const res = await env.DB
+        .prepare("SELECT k, v FROM kv_store WHERE idx = 0 AND k LIKE 'o:%' AND (exp = 0 OR exp > ?)")
+        .bind(now)
+        .all();
+    const rows = res?.results || [];
+    let latestAt = 0;
+    let latestId = '';
+    for (const r of rows) {
+        try {
+            const item = JSON.parse(r.v);
+            const ts = Number(item?.createdAt) || 0;
+            const id = String(item?.id || r.k);
+            if (ts >= latestAt) {
+                latestAt = ts;
+                latestId = id;
+            }
+        } catch {
+            if (!latestId) latestId = r.k;
+        }
+    }
+    return new Response(JSON.stringify({
+        ok: true,
+        count: rows.length,
+        latestId,
+        latestAt,
+    }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    });
+}
+
 export default {
-    fetch: app.fetch,
-    // Phase 2：定时主动生成。wrangler.toml [triggers] crons 配置触发频率。
+    async fetch(request, env, ctx) {
+        const url = new URL(request.url);
+        if (request.method === 'GET' && url.pathname === '/api/unread-summary') {
+            return handleUnreadSummary(request, env);
+        }
+        return app.fetch(request, withD1Outbox(env), ctx);
+    },
     async scheduled(event, env, ctx) {
-        // 检测间隔（App 设置 / PROACTIVE_TICK_MINUTES，默认 5 分钟）没到就直接返回（省 KV 额度）。
+        const e = withD1Outbox(env);
         ctx.waitUntil((async () => {
-            if (!(await shouldRunTickNow(env, event?.scheduledTime))) return;
-            await runProactiveTick(env);
-        })().catch((e) => console.error('[scheduled] proactive tick failed:', e?.message)));
-        // 后台朋友圈：同一个检测间隔，独立的一轮（各自的时间预算，互不拖累）
+            if (!(await shouldRunTickNow(e, event?.scheduledTime))) return;
+            await runProactiveTick(e);
+        })().catch((err) => console.error('[scheduled] proactive tick failed:', err?.message)));
         ctx.waitUntil((async () => {
-            if (!(await shouldRunTickNow(env, event?.scheduledTime))) return;
-            await runMomentsTick(env);
-        })().catch((e) => console.error('[scheduled] moments tick failed:', e?.message)));
-        // 定时生成任务（每日结算 / 角色离线互聊…）：同一个检测间隔，独立一轮
+            if (!(await shouldRunTickNow(e, event?.scheduledTime))) return;
+            await runMomentsTick(e);
+        })().catch((err) => console.error('[scheduled] moments tick failed:', err?.message)));
         ctx.waitUntil((async () => {
-            if (!(await shouldRunTickNow(env, event?.scheduledTime))) return;
-            await runJobsTick(env);
-        })().catch((e) => console.error('[scheduled] jobs tick failed:', e?.message)));
+            if (!(await shouldRunTickNow(e, event?.scheduledTime))) return;
+            await runJobsTick(e);
+        })().catch((err) => console.error('[scheduled] jobs tick failed:', err?.message)));
     },
 };
