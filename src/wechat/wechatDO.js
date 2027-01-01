@@ -9,9 +9,13 @@ import { WechatBridgeCore } from './bridgeCore.js';
 import { ImessageBridgeCore } from '../imessage/imessageCore.js';
 import { QqBridgeCore } from '../qq/qqCore.js';
 import { GenRunnerCore } from '../ai/genRunnerCore.js';
+import { createD1KvAdapter } from '../store/d1KvAdapter.js';
 
 export class WechatBridge {
     constructor(state, env) {
+        if (env && !env.OUTBOX && env.DB) {
+            env = { ...env, OUTBOX: createD1KvAdapter(env.DB) };
+        }
         this.state = state;
         this.env = env;
         // DO 單個值上限 2MB，而角色模板（大世界書 / 長記憶）可能更大 → 超過就切塊存，讀時拼回。
