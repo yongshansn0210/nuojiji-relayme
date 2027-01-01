@@ -9,6 +9,10 @@ binding = "DB"
 database_name = "nuojiji-relay-db"
 database_id = "963b2b61-5989-475e-b6f5-792c26936815"
 
+# Cloudflare Workers AI (10,000 free Neurons/day — runs @cf/baai/bge-m3 multilingual embeddings!)
+[ai]
+binding = "AI"
+
 [triggers]
 crons = ["* * * * *"]
 

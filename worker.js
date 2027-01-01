@@ -1,14 +1,13 @@
-// Cloudflare Workers 入口（D1 零 KV 改造版）。
-// 使用 Cloudflare D1（免费版 100,000 次写入/天 + 5,000,000 次读取/天）完全替代 KV，
-// 100% 兼容糯叽机 App 的全部云端中继接口，并附带轻量 /api/unread-summary 供手机小仓鼠通知插件轮询。
+// Cloudflare Workers 入口（D1 零 KV + 200条滑窗 + BGE-M3 静默云端向量记忆版）。
 
 import { createApp } from './src/app.js';
 import { createD1KvAdapter } from './src/store/d1KvAdapter.js';
+import { createProactiveStore, PROACTIVE_WINDOW_CAP } from './src/store/proactiveStore.js';
 import { runProactiveTick, shouldRunTickNow } from './src/proactive/tick.js';
 import { runMomentsTick } from './src/moments/momentsTick.js';
 import { runJobsTick } from './src/jobs/jobsTick.js';
+import { upsertVectorChunks, searchCloudVectorsByQuery } from './src/proactive/cloudVectorMemory.js';
 
-// 微信桥接的 Durable Object 类
 export { WechatBridge } from './src/wechat/wechatDO.js';
 
 const app = createApp();
@@ -20,33 +19,37 @@ function withD1Outbox(env) {
     return env;
 }
 
-async function handleUnreadSummary(request, env) {
+function checkAuth(request, env) {
     const secret = env?.RELAY_SECRET || '';
     const auth = request.headers.get('authorization') || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (request.headers.get('x-relay-secret') || '').trim();
-    if (!secret || token !== secret) {
-        return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
-            status: 401,
-            headers: { 'content-type': 'application/json' },
-        });
-    }
-    if (!env?.DB) {
-        return new Response(JSON.stringify({ ok: false, error: 'no-db' }), {
-            status: 500,
-            headers: { 'content-type': 'application/json' },
-        });
-    }
+    return Boolean(secret && token === secret);
+}
+
+function jsonResp(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    });
+}
+
+async function handleUnreadSummary(request, env) {
+    if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+    if (!env?.DB) return jsonResp({ ok: false, error: 'no-db' }, 500);
     const now = Date.now();
     const res = await env.DB
         .prepare("SELECT k, v FROM kv_store WHERE idx = 0 AND k LIKE 'o:%' AND (exp = 0 OR exp > ?)")
         .bind(now)
         .all();
     const rows = res?.results || [];
+    let count = 0;
     let latestAt = 0;
     let latestId = '';
     for (const r of rows) {
         try {
             const item = JSON.parse(r.v);
+            if (item?.error) continue; // Ignore failed API error items so no fake banner pops
+            count++;
             const ts = Number(item?.createdAt) || 0;
             const id = String(item?.id || r.k);
             if (ts >= latestAt) {
@@ -54,18 +57,72 @@ async function handleUnreadSummary(request, env) {
                 latestId = id;
             }
         } catch {
+            count++;
             if (!latestId) latestId = r.k;
         }
     }
-    return new Response(JSON.stringify({
-        ok: true,
-        count: rows.length,
-        latestId,
-        latestAt,
-    }), {
-        status: 200,
-        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-    });
+    return jsonResp({ ok: true, count, latestId, latestAt });
+}
+
+async function handleVecApi(request, env, pathname) {
+    if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+    if (!env?.DB) return jsonResp({ ok: false, error: 'no-db' }, 500);
+
+    if (request.method === 'GET' && pathname === '/api/vec/stats') {
+        const rows = await env.DB
+            .prepare('SELECT char_id, source, COUNT(*) as cnt FROM vec_memories GROUP BY char_id, source')
+            .all();
+        const e = withD1Outbox(env);
+        const proactive = await createProactiveStore(e);
+        const pairs = (await proactive.listEnabled()).map((r) => ({
+            charId: r.charId,
+            windowLen: (r.recentMessages || []).length,
+            windowCap: PROACTIVE_WINDOW_CAP,
+        }));
+        return jsonResp({ ok: true, vectors: rows?.results || [], pairs });
+    }
+
+    if (request.method === 'POST' && pathname === '/api/vec/import') {
+        const body = await request.json().catch(() => null);
+        if (!body?.charId || !Array.isArray(body.chunks)) {
+            return jsonResp({ ok: false, error: 'charId and chunks[] required' }, 400);
+        }
+        const out = await upsertVectorChunks(env, String(body.charId), body.chunks.slice(0, 40));
+        return jsonResp({ ok: true, ...out });
+    }
+
+    if (request.method === 'POST' && pathname === '/api/vec/search') {
+        const body = await request.json().catch(() => null);
+        if (!body?.charId || !body?.query) {
+            return jsonResp({ ok: false, error: 'charId and query required' }, 400);
+        }
+        const hits = await searchCloudVectorsByQuery(env, String(body.charId), String(body.query), Number(body.topK) || 5, true);
+        return jsonResp({ ok: true, hits });
+    }
+
+    if (request.method === 'POST' && pathname === '/api/vec/seed-window') {
+        const body = await request.json().catch(() => null);
+        if (!body?.charId || !Array.isArray(body.messages)) {
+            return jsonResp({ ok: false, error: 'charId and messages[] required' }, 400);
+        }
+        const e = withD1Outbox(env);
+        const proactive = await createProactiveStore(e);
+        const pairs = await proactive.listEnabled();
+        const target = pairs.find((p) => String(p.charId) === String(body.charId));
+        if (!target) return jsonResp({ ok: false, error: 'character not registered yet' }, 404);
+        const existing = Array.isArray(target.recentMessages) ? target.recentMessages : [];
+        const seeded = body.messages.slice(-PROACTIVE_WINDOW_CAP);
+        // Put seeded history before any newer messages already in existing
+        const seedMaxTs = seeded.reduce((mx, m) => Math.max(mx, Number(m?.timestamp) || 0), 0);
+        const newer = seedMaxTs > 0 ? existing.filter((m) => (Number(m?.timestamp) || 0) > seedMaxTs) : [];
+        const merged = [...seeded, ...newer].slice(-PROACTIVE_WINDOW_CAP);
+        await proactive.patch(target.inboxId, String(target.userId), String(target.charId), {
+            recentMessages: merged,
+        });
+        return jsonResp({ ok: true, windowLen: merged.length });
+    }
+
+    return jsonResp({ ok: false, error: 'not found' }, 404);
 }
 
 export default {
@@ -73,6 +130,9 @@ export default {
         const url = new URL(request.url);
         if (request.method === 'GET' && url.pathname === '/api/unread-summary') {
             return handleUnreadSummary(request, env);
+        }
+        if (url.pathname.startsWith('/api/vec/')) {
+            return handleVecApi(request, env, url.pathname);
         }
         return app.fetch(request, withD1Outbox(env), ctx);
     },

@@ -22,6 +22,7 @@ import { renderTranscript } from '../proactive/tick.js';
 import { renderTimeTokens } from '../util/timeTokens.js';
 import { renderRandomSlots, normalizeRandomSlots } from '../util/randomSlots.js';
 import { buildMemoryContext } from '../proactive/mcpContext.js';
+import { searchCloudVectors } from '../proactive/cloudVectorMemory.js';
 import { createProactiveStore, PROACTIVE_WINDOW_CAP } from '../store/proactiveStore.js';
 import { b64ToBytes } from '../wechat/ilinkClient.js';
 
@@ -423,7 +424,11 @@ export class ChannelBridgeCore {
             window = [...(rec.recentMessages || []), ...userWindowMsgs].slice(-PROACTIVE_WINDOW_CAP);
             const transcript = renderTranscript(window, rec.timeSpec);
             let memory = '';
-            try { memory = await buildMemoryContext(rec.mcpContextServers, window, { userId: rec.userId, characterId: rec.charId }); } catch { /* 無記憶 MCP */ }
+            try { memory = await buildMemoryContext(rec.mcpContextServers, window, { userId: rec.userId, characterId: rec.charId }); } catch { /* 无记忆 MCP */ }
+            try {
+                const cloudMem = await searchCloudVectors(this.env, rec.charId, window, 6);
+                if (cloudMem) memory = memory ? `${memory}\n${cloudMem}` : cloudMem;
+            } catch { /* ignore */ }
             // 🎲 隨機槽：每次生成各抽一段，抽中哪段寫進對話記錄，App 拉回時把心聲美化切到同一套
             const slotted = renderRandomSlots(renderTimeTokens(rec.promptTemplate, rec.timeSpec, now(), rec.lastInteractionAt || 0), rec.randomSlots, rec.lastRandomPicks);
             randomPicks = slotted.picks;

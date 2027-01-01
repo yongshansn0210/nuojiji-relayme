@@ -11,6 +11,7 @@ import { dispatchPush } from '../push/pushSender.js';
 import { nowMs, extractPushBodies } from '../util/ids.js';
 import { renderTimeTokens, messageStamp } from '../util/timeTokens.js';
 import { buildMemoryContext } from './mcpContext.js';
+import { searchCloudVectors } from './cloudVectorMemory.js';
 import { runProactiveToolLoop } from './proactiveToolPrefetch.js';
 import { createKvStore } from '../store/kvStore.js';
 import { readTickMinutes, DEFAULT_TICK_MINUTES } from './tickConfig.js';
@@ -283,6 +284,12 @@ export async function runProactiveTick(env) {
                 );
             } catch (e) {
                 console.warn('[proactive] memory context failed:', e?.message);
+            }
+            try {
+                const cloudMem = await searchCloudVectors(env, rec.charId, rec.recentMessages, 6);
+                if (cloudMem) memory = memory ? `${memory}\n${cloudMem}` : cloudMem;
+            } catch (e) {
+                console.warn('[proactive] cloud vector memory failed:', e?.message);
             }
             // 🛠️ 主动用工具（action-mode MCP tool-loop）：用户开了 mcpProactiveToolUse 时，角色主动开口前
             //    先决策是否调工具（搜热搜/新闻等），把素材拼进转录。受 tick 墙钟预算约束（deadline 到点即停），

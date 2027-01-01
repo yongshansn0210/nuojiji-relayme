@@ -18,7 +18,7 @@
 //
 // 🔒 promptTemplate 是手机端拼好的文本，后端只 String.replaceAll 占位符，不含任何提示词逻辑。
 
-export const PROACTIVE_WINDOW_CAP = 30;
+export const PROACTIVE_WINDOW_CAP = 200;
 // 后端 cron 触发后的最小静默（防 1 分钟 cron 连发；与手机端冷却独立）
 export const BACKEND_FIRE_COOLDOWN_MS = 20 * 60 * 1000;
 // 生成失败后的短冷却：失败不回退到原值（否则下一分钟 cron 就重试 → API 持续报错时每分钟烧钱），

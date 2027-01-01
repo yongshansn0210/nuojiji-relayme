@@ -26,6 +26,7 @@ import { registerJobsRoutes } from './jobs/routes.js';
 import { registerNoticeRoutes } from './push/noticeRoutes.js';
 import { normalizeSendCap, normalizeSendTimes } from './proactive/sendCap.js';
 import { mergeIncomingWindow } from './proactive/windowMerge.js';
+import { archiveEvictedMessages } from './proactive/cloudVectorMemory.js';
 import { normalizeRandomSlots } from './util/randomSlots.js';
 
 const VERSION = '1.3.1';
@@ -520,6 +521,10 @@ export function createApp() {
             const merged = mergeIncomingWindow(existing, recentMessages, lastInteractionAt);
             patch.recentMessages = merged.recentMessages;
             patch.lastInteractionAt = merged.lastInteractionAt;
+            if (merged.evicted?.length) {
+                const bg = archiveEvictedMessages(c.env, String(charId), merged.evicted);
+                if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(bg);
+            }
         } else if (typeof lastInteractionAt === 'number') {
             patch.lastInteractionAt = Math.max(lastInteractionAt, Number(existing?.bridgeInteractionAt) || 0);
         }

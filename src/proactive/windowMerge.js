@@ -28,13 +28,33 @@ export function mergeIncomingWindow(existing, incoming, incomingLast) {
     const inc = Array.isArray(incoming) ? incoming : [];
     const prev = Array.isArray(existing?.recentMessages) ? existing.recentMessages : [];
     const incLatest = inc.reduce((mx, m) => Math.max(mx, msgTs(m)), 0);
-    // 手機窗口裡完全沒有時間戳 → 無從比較，照舊以手機為準
+    const incEarliest = inc.reduce((mn, m) => {
+        const t = msgTs(m);
+        return t > 0 ? Math.min(mn, t) : mn;
+    }, Infinity);
+
+    // Keep older messages from prev so 30-msg syncs accumulate up to PROACTIVE_WINDOW_CAP (200)!
+    const older = Number.isFinite(incEarliest)
+        ? prev.filter((m) => {
+            const t = msgTs(m);
+            if (t <= 0 || t >= incEarliest) return false;
+            return !inc.some((x) => sameMsg(x, m) && Math.abs(msgTs(x) - t) < 120000);
+        })
+        : [];
+
+    // Keep newer bridge messages from prev too
     const newer = incLatest
         ? prev.filter((m) => msgTs(m) > incLatest && !inc.some((x) => sameMsg(x, m) && Math.abs(msgTs(x) - msgTs(m)) < 120000))
         : [];
+
+    const combined = [...older, ...inc, ...newer];
+    const evicted = combined.length > PROACTIVE_WINDOW_CAP
+        ? combined.slice(0, combined.length - PROACTIVE_WINDOW_CAP)
+        : [];
     return {
-        recentMessages: [...inc, ...newer].slice(-PROACTIVE_WINDOW_CAP),
-        // 只保護聊天橋接記下的時間（bridgeInteractionAt）；後端自己發主動消息推進的那個照舊讓手機校正
+        recentMessages: combined.slice(-PROACTIVE_WINDOW_CAP),
+        evicted,
+        // 只保护聊天桥接记下的时间（bridgeInteractionAt）；后端自己发主动消息推进的那个照旧让手机校正
         lastInteractionAt: Math.max(Number(incomingLast) || 0, Number(existing?.bridgeInteractionAt) || 0),
     };
 }
