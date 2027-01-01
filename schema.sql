@@ -1,0 +1,8 @@
+CREATE TABLE IF NOT EXISTS kv_store (
+    k TEXT NOT NULL,
+    idx INTEGER NOT NULL DEFAULT 0,
+    v TEXT NOT NULL,
+    exp INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (k, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_kv_exp ON kv_store (exp) WHERE exp > 0;
