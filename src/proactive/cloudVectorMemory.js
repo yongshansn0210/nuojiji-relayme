@@ -1,14 +1,14 @@
 // Silent built-in Cloudflare Workers AI (@cf/baai/bge-m3 + @cf/baai/bge-reranker-base) + D1 vector memory engine.
-// Stage 1: BGE-M3 cosine + Chinese bigram hybrid recall -> top 36 candidates
+// Stage 1: BGE-M3 cosine + Chinese bigram hybrid recall -> top 50 candidates
 // Stage 2: BGE-Reranker-Base cross-encoder reranking + overlap dedup -> top 15 distinct memories!
 
 const EMBED_MODEL = '@cf/baai/bge-m3';
 const RERANK_MODEL = '@cf/baai/bge-reranker-base';
 const DEFAULT_TOP_K = 15;
-const CANDIDATE_POOL = 24;
+const CANDIDATE_POOL = 50;
 const MAX_RETURN_CHARS = 7500;
 const EMBED_TIMEOUT_MS = 8000;
-const RERANK_TIMEOUT_MS = 6500;
+const RERANK_TIMEOUT_MS = 10000;
 const RERANK_QUERY_MAX_CHARS = 400;
 const RERANK_CONTEXT_MAX_CHARS = 450;
 
@@ -148,7 +148,7 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
         }
         scored.sort((a, b) => b.score - a.score);
         const safeTopK = Math.max(1, Number(topK) || DEFAULT_TOP_K);
-        const poolSize = Math.min(CANDIDATE_POOL, Math.max(safeTopK + 9, 16));
+        const poolSize = CANDIDATE_POOL;
         const candidates = scored.slice(0, poolSize);
         if (candidates.length === 0) {
             return rawMode ? { reranked: false, rerankError: null, elapsedMs: Date.now() - t0, hits: [] } : '';
