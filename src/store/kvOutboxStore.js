@@ -11,6 +11,7 @@
 //   reqId: `r:<requestId>`           → 去重标记
 
 import { resolveTtlMs } from './outboxStore.js';
+import { countVisibleBubbles } from '../util/visibleBubbles.js';
 
 // 旧版手机（不带 scan 参数）的前缀扫描节流：isolate 级内存，重启即清零（最坏退回旧行为，不会更糟）
 const _lastScanAt = new Map();
@@ -50,6 +51,22 @@ export class KvOutboxStore {
 
     async put(inboxId, item) {
         await this.kv.put(`o:${inboxId}:${item.id}`, JSON.stringify(item), { expirationTtl: this.ttlSec });
+        // Persist a lightweight unseen mirror so background Nuojiji drains (/ack) don't hide alerts from Wechat helper
+        try {
+            if (!item?.error) {
+                const bubbles = countVisibleBubbles(item?.content);
+                if (bubbles > 0) {
+                    const unseen = {
+                        id: String(item.id),
+                        charId: String(item.charId || item.id),
+                        bubbles,
+                        createdAt: Number(item.createdAt) || Date.now(),
+                        proactive: !!item.proactive,
+                    };
+                    await this.kv.put(`unseen:${item.id}`, JSON.stringify(unseen), { expirationTtl: 86400 });
+                }
+            }
+        } catch { /* non-fatal */ }
         // 💸 索引写后回读校验：两个 put 并发互相覆盖索引时（见 list 注释），回读发现自己不在就补写。
         //    这样索引本身就可靠，日常排水不必每次都 kv.list 兜底（list 免费额度每天只有 1000 次）。
         //    回读只花读额度（每天 10 万次），正常情况不多写。

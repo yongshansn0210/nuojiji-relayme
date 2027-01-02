@@ -7,6 +7,7 @@ import { runProactiveTick, shouldRunTickNow } from './src/proactive/tick.js';
 import { runMomentsTick } from './src/moments/momentsTick.js';
 import { runJobsTick } from './src/jobs/jobsTick.js';
 import { upsertVectorChunks, searchCloudVectorsByQuery } from './src/proactive/cloudVectorMemory.js';
+import { countVisibleBubbles } from './src/util/visibleBubbles.js';
 
 export { WechatBridge } from './src/wechat/wechatDO.js';
 
@@ -33,38 +34,7 @@ function jsonResp(data, status = 200) {
     });
 }
 
-const SKIP_COMMITMENT_RE = /\[\s*SKIP[\s_-]*COMMITMENT|^\s*SKIP[_-]COMMITMENT/i;
 const CLIENT_BUSY_TTL_MS = 150_000; // 2.5 min rolling pause while user is in Nuojiji or on a voice call
-
-function countVisibleBubbles(content) {
-    if (!content || typeof content !== 'string') return 0;
-    const trimmed = content.trim();
-    if (!trimmed || SKIP_COMMITMENT_RE.test(trimmed)) return 0;
-    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
-    let visible = 0;
-    let sawJson = false;
-    for (const line of lines) {
-        if (!line.startsWith('{')) continue;
-        let obj;
-        try { obj = JSON.parse(line); } catch { continue; }
-        if (!obj || typeof obj !== 'object') continue;
-        sawJson = true;
-        const t = obj.t;
-        if (t === 'text' && typeof obj.c === 'string' && obj.c.trim()) {
-            visible++;
-        } else if (
-            t === 'voice' || t === 'sticker' || t === 'image' || t === 'sim_img' ||
-            t === 'simulated_image' || t === 'video' || t === 'forward' ||
-            t === 'transfer' || t === 'gift'
-        ) {
-            visible++;
-        }
-    }
-    if (visible > 0) return visible;
-    // If valid JSON-Lines with zero visible bubbles (e.g. only hidden xinsheng/memory/state), count as 0!
-    if (sawJson) return 0;
-    return 1;
-}
 
 async function handleUnreadSummary(request, env) {
     if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
@@ -73,6 +43,8 @@ async function handleUnreadSummary(request, env) {
     const url = new URL(request.url);
     const fg = url.searchParams.get('fg') === '1';
     const inCall = url.searchParams.get('inCall') === '1';
+    const clearUnseen = url.searchParams.get('clearUnseen') === '1';
+    const lastExitTs = Number(url.searchParams.get('lastExitTs')) || 0;
 
     if (fg || inCall) {
         const until = now + CLIENT_BUSY_TTL_MS;
@@ -86,11 +58,81 @@ async function handleUnreadSummary(request, env) {
         }
     }
 
+    if (fg || clearUnseen) {
+        try {
+            await env.DB.prepare("DELETE FROM kv_store WHERE k LIKE 'unseen:%'").run();
+        } catch { /* ignore */ }
+    }
+
     const res = await env.DB
-        .prepare("SELECT k, v FROM kv_store WHERE idx = 0 AND k LIKE 'o:%' AND (exp = 0 OR exp > ?)")
+        .prepare("SELECT k, v FROM kv_store WHERE idx = 0 AND (k LIKE 'o:%' OR k LIKE 'unseen:%') AND (exp = 0 OR exp > ?)")
         .bind(now)
         .all();
     const rows = res?.results || [];
+
+    const merged = new Map(); // id -> { id, contactKey, bubbles, ts, inOutbox }
+    const staleUnseenKeys = [];
+
+    // Pass 1: real undrained outbox items (o:*)
+    for (const r of rows) {
+        if (!r.k.startsWith('o:')) continue;
+        try {
+            const item = JSON.parse(r.v);
+            if (item?.error) continue;
+            const bubbles = countVisibleBubbles(item?.content);
+            if (bubbles <= 0) continue;
+            const id = String(item?.id || r.k);
+            merged.set(id, {
+                id,
+                contactKey: String(item?.charId || id),
+                bubbles,
+                ts: Number(item?.createdAt) || 0,
+                inOutbox: true,
+            });
+        } catch {
+            merged.set(r.k, { id: r.k, contactKey: r.k, bubbles: 1, ts: 0, inOutbox: true });
+        }
+    }
+
+    // Pass 2: unseen mirror items (survives Nuojiji silent background /ack drains!)
+    if (!fg && !clearUnseen) {
+        for (const r of rows) {
+            if (!r.k.startsWith('unseen:')) continue;
+            try {
+                const u = JSON.parse(r.v);
+                const id = String(u?.id || r.k.slice(7));
+                if (merged.has(id)) continue; // already counted from o:*
+                const ts = Number(u?.createdAt) || 0;
+                const bubbles = Math.max(0, Number(u?.bubbles) || 0);
+                if (bubbles <= 0) {
+                    staleUnseenKeys.push(r.k);
+                    continue;
+                }
+                // Already drained from o:* AND user stayed in Nuojiji until after this message was created -> already seen!
+                if (lastExitTs > 0 && ts > 0 && ts <= lastExitTs) {
+                    staleUnseenKeys.push(r.k);
+                    continue;
+                }
+                merged.set(id, {
+                    id,
+                    contactKey: String(u?.charId || id),
+                    bubbles,
+                    ts,
+                    inOutbox: false,
+                });
+            } catch {
+                staleUnseenKeys.push(r.k);
+            }
+        }
+    }
+
+    if (staleUnseenKeys.length > 0) {
+        try {
+            const stmts = staleUnseenKeys.map((k) => env.DB.prepare('DELETE FROM kv_store WHERE k = ?').bind(k));
+            await env.DB.batch(stmts);
+        } catch { /* ignore */ }
+    }
+
     let count = 0;
     let messageCount = 0;
     let latestAt = 0;
@@ -98,29 +140,14 @@ async function handleUnreadSummary(request, env) {
     const contacts = new Set();
     const sigParts = [];
 
-    for (const r of rows) {
-        try {
-            const item = JSON.parse(r.v);
-            if (item?.error) continue; // Ignore failed API error items
-            const bubbles = countVisibleBubbles(item?.content);
-            if (bubbles <= 0) continue; // Ignore SKIP_COMMITMENT or hidden-only items
-            count++;
-            messageCount += bubbles;
-            const contactKey = String(item?.charId || item?.id || r.k);
-            contacts.add(contactKey);
-            const ts = Number(item?.createdAt) || 0;
-            const id = String(item?.id || r.k);
-            sigParts.push(`${id}:${bubbles}`);
-            if (ts >= latestAt) {
-                latestAt = ts;
-                latestId = id;
-            }
-        } catch {
-            count++;
-            messageCount++;
-            contacts.add(r.k);
-            sigParts.push(`${r.k}:1`);
-            if (!latestId) latestId = r.k;
+    for (const m of merged.values()) {
+        count++;
+        messageCount += m.bubbles;
+        contacts.add(m.contactKey);
+        sigParts.push(`${m.id}:${m.bubbles}`);
+        if (m.ts >= latestAt) {
+            latestAt = m.ts;
+            latestId = m.id;
         }
     }
     sigParts.sort();
