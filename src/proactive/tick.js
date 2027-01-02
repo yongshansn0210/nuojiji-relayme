@@ -116,6 +116,20 @@ export async function runProactiveTick(env) {
     const now = nowMs();
     const tickStart = Date.now();
 
+    // 📵 客户端前台活跃 / 语音通话免打扰：小仓鼠上报用户正在糯叽机前台或正在通话中 → 暂停云端主动发消息
+    if (env?.DB) {
+        try {
+            const busyRow = await env.DB
+                .prepare("SELECT v, exp FROM kv_store WHERE k = 'presence:client_busy' AND idx = 0 AND exp > ?")
+                .bind(now)
+                .first();
+            if (busyRow) {
+                console.log('[proactive] client foreground/in-call busy, skip tick');
+                return { pairs: 0, processed: 0, fired: 0, skippedBusy: true };
+            }
+        } catch { /* ignore */ }
+    }
+
     // 🔒 重入锁：Workers scheduled 无重入守卫，tick 超 60s 时下一轮 cron 会并发 → 同一 pair 双发双扣费。
     //    锁带 TTL，tick 崩溃也会自动释放。
     //    ⚠️ TTL 必须 ≥ 单 pair 最长耗时：tool-loop(≤25s 预算) + runGeneration(≤180s) + 余量 → 取 300s。

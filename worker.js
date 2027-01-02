@@ -33,35 +33,109 @@ function jsonResp(data, status = 200) {
     });
 }
 
+const SKIP_COMMITMENT_RE = /\[\s*SKIP[\s_-]*COMMITMENT|^\s*SKIP[_-]COMMITMENT/i;
+const CLIENT_BUSY_TTL_MS = 150_000; // 2.5 min rolling pause while user is in Nuojiji or on a voice call
+
+function countVisibleBubbles(content) {
+    if (!content || typeof content !== 'string') return 0;
+    const trimmed = content.trim();
+    if (!trimmed || SKIP_COMMITMENT_RE.test(trimmed)) return 0;
+    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+    let visible = 0;
+    let sawJson = false;
+    for (const line of lines) {
+        if (!line.startsWith('{')) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (!obj || typeof obj !== 'object') continue;
+        sawJson = true;
+        const t = obj.t;
+        if (t === 'text' && typeof obj.c === 'string' && obj.c.trim()) {
+            visible++;
+        } else if (
+            t === 'voice' || t === 'sticker' || t === 'image' || t === 'sim_img' ||
+            t === 'simulated_image' || t === 'video' || t === 'forward' ||
+            t === 'transfer' || t === 'gift'
+        ) {
+            visible++;
+        }
+    }
+    if (visible > 0) return visible;
+    // If valid JSON-Lines with zero visible bubbles (e.g. only hidden xinsheng/memory/state), count as 0!
+    if (sawJson) return 0;
+    return 1;
+}
+
 async function handleUnreadSummary(request, env) {
     if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
     if (!env?.DB) return jsonResp({ ok: false, error: 'no-db' }, 500);
     const now = Date.now();
+    const url = new URL(request.url);
+    const fg = url.searchParams.get('fg') === '1';
+    const inCall = url.searchParams.get('inCall') === '1';
+
+    if (fg || inCall) {
+        const until = now + CLIENT_BUSY_TTL_MS;
+        try {
+            await env.DB
+                .prepare("INSERT OR REPLACE INTO kv_store (k, idx, v, exp) VALUES ('presence:client_busy', 0, ?, ?)")
+                .bind(JSON.stringify({ until, fg, inCall, updatedAt: now }), until)
+                .run();
+        } catch (e) {
+            console.warn('[presence] record busy failed:', e?.message || e);
+        }
+    }
+
     const res = await env.DB
         .prepare("SELECT k, v FROM kv_store WHERE idx = 0 AND k LIKE 'o:%' AND (exp = 0 OR exp > ?)")
         .bind(now)
         .all();
     const rows = res?.results || [];
     let count = 0;
+    let messageCount = 0;
     let latestAt = 0;
     let latestId = '';
+    const contacts = new Set();
+    const sigParts = [];
+
     for (const r of rows) {
         try {
             const item = JSON.parse(r.v);
-            if (item?.error) continue; // Ignore failed API error items so no fake banner pops
+            if (item?.error) continue; // Ignore failed API error items
+            const bubbles = countVisibleBubbles(item?.content);
+            if (bubbles <= 0) continue; // Ignore SKIP_COMMITMENT or hidden-only items
             count++;
+            messageCount += bubbles;
+            const contactKey = String(item?.charId || item?.id || r.k);
+            contacts.add(contactKey);
             const ts = Number(item?.createdAt) || 0;
             const id = String(item?.id || r.k);
+            sigParts.push(`${id}:${bubbles}`);
             if (ts >= latestAt) {
                 latestAt = ts;
                 latestId = id;
             }
         } catch {
             count++;
+            messageCount++;
+            contacts.add(r.k);
+            sigParts.push(`${r.k}:1`);
             if (!latestId) latestId = r.k;
         }
     }
-    return jsonResp({ ok: true, count, latestId, latestAt });
+    sigParts.sort();
+    const contactCount = contacts.size;
+    const signature = count > 0 ? `${contactCount}|${messageCount}|${sigParts.join(',')}` : '';
+    return jsonResp({
+        ok: true,
+        count,
+        contactCount,
+        messageCount,
+        latestId,
+        latestAt,
+        signature,
+        busyRecorded: Boolean(fg || inCall),
+    });
 }
 
 async function handleVecApi(request, env, pathname) {

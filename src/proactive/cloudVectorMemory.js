@@ -11,6 +11,9 @@ const EMBED_TIMEOUT_MS = 8000;
 const RERANK_TIMEOUT_MS = 10000;
 const RERANK_QUERY_MAX_CHARS = 400;
 const RERANK_CONTEXT_MAX_CHARS = 450;
+const ARCHIVE_CHUNK_TARGET_CHARS = 320;
+const ARCHIVE_CHUNK_MAX_CHARS = 350;
+const ARCHIVE_OVERLAP_CHARS = 50;
 
 function withTimeout(promise, ms, label = 'op') {
     let timer;
@@ -79,6 +82,50 @@ function isTooSimilarSets(aSet, bSet) {
     for (const x of aSet) if (bSet.has(x)) inter++;
     const overlap = inter / Math.min(aSet.size, bSet.size);
     return overlap > 0.55;
+}
+
+function extractQueryKeywords(query) {
+    const raw = String(query || '').toLowerCase();
+    const parts = raw.split(/[\s\p{P}\p{S}]+/u).map((s) => s.trim()).filter((s) => s.length >= 2);
+    return Array.from(new Set(parts)).slice(0, 24);
+}
+
+function extractBestRerankWindow(text, qBigrams, qKeywords, maxChars = RERANK_CONTEXT_MAX_CHARS) {
+    const src = String(text || '');
+    if (src.length <= maxChars) return src;
+    if ((!qBigrams || qBigrams.size === 0) && (!qKeywords || qKeywords.length === 0)) {
+        return src.slice(0, maxChars);
+    }
+
+    const maxStart = src.length - maxChars;
+    const step = Math.max(40, Math.floor(maxChars / 5));
+    const starts = [];
+    for (let pos = 0; pos < maxStart; pos += step) starts.push(pos);
+    starts.push(maxStart);
+
+    let bestStart = 0;
+    let bestScore = -1;
+    for (const st of starts) {
+        const win = src.slice(st, st + maxChars);
+        const clean = win.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+        let sc = 0;
+        if (qBigrams) {
+            for (const bg of qBigrams) {
+                if (clean.includes(bg)) sc += 2;
+            }
+        }
+        if (qKeywords) {
+            const lowerWin = win.toLowerCase();
+            for (const kw of qKeywords) {
+                if (lowerWin.includes(kw)) sc += 3;
+            }
+        }
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestStart = st;
+        }
+    }
+    return src.slice(bestStart, bestStart + maxChars);
 }
 
 export async function embedTexts(env, texts) {
@@ -154,7 +201,8 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
             return rawMode ? { reranked: false, rerankError: null, elapsedMs: Date.now() - t0, hits: [] } : '';
         }
 
-        // Stage 2: Cross-Encoder Reranking (@cf/baai/bge-reranker-base) with hard timeout fallback
+        // Stage 2: Cross-Encoder Reranking (@cf/baai/bge-reranker-base) with dynamic window + hard timeout fallback
+        const qKeywords = extractQueryKeywords(query);
         let ordered = candidates;
         let reranked = false;
         let rerankError = null;
@@ -162,7 +210,9 @@ export async function searchCloudVectorsByQuery(env, charId, query, topK = DEFAU
             const rr = await withTimeout(
                 env.AI.run(RERANK_MODEL, {
                     query: String(query).slice(0, RERANK_QUERY_MAX_CHARS),
-                    contexts: candidates.map((c) => ({ text: c.text.slice(0, RERANK_CONTEXT_MAX_CHARS) })),
+                    contexts: candidates.map((c) => ({
+                        text: extractBestRerankWindow(c.text, qBigrams, qKeywords, RERANK_CONTEXT_MAX_CHARS),
+                    })),
                     top_k: candidates.length,
                 }),
                 RERANK_TIMEOUT_MS,
@@ -256,23 +306,82 @@ export async function upsertVectorChunks(env, charId, chunks) {
 
 export async function archiveEvictedMessages(env, charId, evicted) {
     if (!env?.DB || !env?.AI || !charId || !Array.isArray(evicted) || evicted.length === 0) return;
-    const chunks = [];
-    const STEP = 6;
-    for (let i = 0; i < evicted.length; i += STEP) {
-        const group = evicted.slice(i, i + STEP);
-        const lines = group
-            .map((m) => {
-                const who = (m?.sender === 'me' || m?.role === 'user') ? 'User' : 'Char';
-                const t = String(m?.text || m?.content || '').trim();
-                return t ? `${who}: ${t}` : '';
-            })
-            .filter(Boolean);
-        if (lines.length === 0) continue;
-        const ts = Number(group[group.length - 1]?.timestamp) || Date.now();
-        const text = lines.join('\n').slice(0, 1200);
-        const id = `auto_${String(charId).slice(0, 12)}_${ts}_${text.length}`;
-        chunks.push({ id, text, ts, source: 'auto_evict' });
+
+    const units = [];
+    for (const m of evicted) {
+        const who = (m?.sender === 'me' || m?.role === 'user') ? 'User' : 'Char';
+        const t = String(m?.text || m?.content || '').trim();
+        if (!t) continue;
+        const ts = Number(m?.timestamp) || Date.now();
+        const prefix = `${who}: `;
+        const fullLine = `${prefix}${t}`;
+        if (fullLine.length <= ARCHIVE_CHUNK_MAX_CHARS) {
+            units.push({ line: fullLine, ts });
+        } else {
+            const bodyCap = Math.max(120, ARCHIVE_CHUNK_TARGET_CHARS - prefix.length);
+            const stride = Math.max(80, bodyCap - ARCHIVE_OVERLAP_CHARS);
+            for (let off = 0; off < t.length; off += stride) {
+                const slice = t.slice(off, off + bodyCap);
+                units.push({ line: `${prefix}${slice}`, ts });
+                if (off + bodyCap >= t.length) break;
+            }
+        }
     }
+    if (units.length === 0) return;
+
+    const chunks = [];
+    let i = 0;
+    let idx = 0;
+    let carryOverlap = '';
+    while (i < units.length) {
+        const lines = [];
+        let totalLen = 0;
+        let lastTs = units[i].ts;
+        let endIdx = i;
+
+        if (carryOverlap) {
+            lines.push(carryOverlap);
+            totalLen += carryOverlap.length;
+            carryOverlap = '';
+        }
+
+        while (endIdx < units.length) {
+            const u = units[endIdx];
+            const addLen = (lines.length ? 1 : 0) + u.line.length;
+            if (lines.length > 0 && totalLen + addLen > ARCHIVE_CHUNK_MAX_CHARS) break;
+            lines.push(u.line);
+            totalLen += addLen;
+            lastTs = u.ts || lastTs;
+            endIdx++;
+            if (totalLen >= ARCHIVE_CHUNK_TARGET_CHARS) break;
+        }
+
+        if (endIdx === i) {
+            // Safety progress guard if carryOverlap filled budget
+            lines.length = 0;
+            lines.push(units[i].line.slice(0, ARCHIVE_CHUNK_MAX_CHARS));
+            lastTs = units[i].ts;
+            endIdx = i + 1;
+        }
+
+        const text = lines.join('\n').slice(0, ARCHIVE_CHUNK_MAX_CHARS);
+        const id = `auto_${String(charId).slice(0, 12)}_${lastTs}_${idx}_${text.length}`;
+        chunks.push({ id, text, ts: lastTs, source: 'auto_evict' });
+        idx++;
+
+        if (endIdx >= units.length) break;
+        const consumed = endIdx - i;
+        const lastUnitLine = units[endIdx - 1]?.line || '';
+        if (consumed >= 2 && lastUnitLine.length <= 90) {
+            i = endIdx - 1;
+        } else {
+            carryOverlap = lastUnitLine.length > ARCHIVE_OVERLAP_CHARS
+                ? `…${lastUnitLine.slice(-ARCHIVE_OVERLAP_CHARS)}`
+                : lastUnitLine;
+            i = endIdx;
+        }
+    }
+
     if (chunks.length > 0) {
         await upsertVectorChunks(env, charId, chunks).catch((e) =>
             console.warn('[cloudVec] archive evicted failed:', e?.message || e)
