@@ -83,6 +83,8 @@ const TICK_WALL_BUDGET_MS = 25_000;
 //    只留 1 分钟下限：手机端后台循环本来就每分钟评估一次，同时防重叠 tick 对同一对双发。
 //    想少收由用户自己的「一段时间内最多几次」上限管。
 const PAIR_MIN_GAP_MS = 60 * 1000;
+// 刚聊完或刚发完延迟回复后的自然留白期（15 分钟）：防止延迟回复/手动回复刚结束 1-2 分钟内云端主动突然冷启动插话
+const POST_INTERACTION_GRACE_MS = 15 * 60 * 1000;
 function pairCooldownMs(rec) {
     if (rec?.mode === 'interval') return Math.max(PAIR_MIN_GAP_MS, intervalToMs(rec.interval, rec.intervalUnit));
     return PAIR_MIN_GAP_MS;
@@ -204,6 +206,15 @@ export async function runProactiveTick(env) {
             }
             const cooldownMs = pairCooldownMs(rec);
             if (!commit && rec.lastFiredAt && (now - rec.lastFiredAt) < cooldownMs) continue;
+            // 刚互动过 / 刚延迟回复完 15 分钟内不冷不丁再发一条主动消息（到点承诺除外）
+            if (!commit) {
+                const latestActivityAt = Math.max(
+                    Number(rec.lastInteractionAt) || 0,
+                    windowLatestAt(rec.recentMessages) || 0,
+                    Number(rec.lifeState?.lastProactiveSentAt) || 0
+                );
+                if (latestActivityAt > 0 && (now - latestActivityAt) < POST_INTERACTION_GRACE_MS) continue;
+            }
             // 🔢 用户设的「一段时间内最多主动几次」：窗口内已发满 → 不管冲动值 / 承诺，先憋着
             if (isSendCapReached(rec, now)) continue;
 

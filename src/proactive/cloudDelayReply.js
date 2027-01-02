@@ -410,12 +410,20 @@ export async function runDelayedReplyTick(env) {
 
             const ls = rec.lifeState || {};
             await proactive.patch(rec.inboxId, rec.userId, rec.charId, {
-                lifeState: { ...ls, lastImpulseAt: now, unansweredStreak: 0, pendingUserQuestion: false },
+                lifeState: {
+                    ...ls,
+                    lastImpulseAt: now,
+                    lastProactiveSentAt: now,
+                    unansweredStreak: 0,
+                    pendingUserQuestion: false,
+                },
                 recentMessages: nextWindow,
                 lastInteractionAt: now,
                 lastCloudDelayHandledTs: latestUserTs,
                 ...(Object.keys(randomPicks).length ? { lastRandomPicks: { ...(rec.lastRandomPicks || {}), ...randomPicks } } : {}),
             });
+            // 同步刷新主动消息发射槽，防止云端延迟回复刚发完 1-2 分钟内又被主动 tick 撞车连发
+            try { await proactive.claimFire(rec.inboxId, rec.userId, rec.charId, now); } catch { /* ignore */ }
 
             // 推送叫醒（逐气泡节奏，与主动消息一致）
             try {
