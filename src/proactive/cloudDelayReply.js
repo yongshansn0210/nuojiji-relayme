@@ -27,6 +27,7 @@ import {
     recordCloudDelaySend,
 } from './paceControl.js';
 import { prepareLifeSparks, recordSparkFeedback } from './lifeSparkEngine.js';
+import { fillMissingSurfVars } from './surfFallback.js';
 
 const DELAY_KEY_PREFIX = 'delay:';
 const DELAY_TICKET_TTL_SEC = 12 * 3600;
@@ -366,7 +367,10 @@ export async function runDelayedReplyTick(env) {
                 const sp = await prepareLifeSparks(env, rec, { mode: 'delay', now });
                 arcBlock = sp?.promptBlock || '';
             } catch (e) { console.warn('[cloudDelay] lifeSpark arc failed:', e?.message); }
-            const systemContent = fillTemplate(slotted, { transcript, reason, memory }) + arcBlock + RELAY_PACE_PROMPT;
+            let systemContent = fillTemplate(slotted, { transcript, reason, memory }) + arcBlock + RELAY_PACE_PROMPT;
+            try {
+                systemContent = await fillMissingSurfVars(env, String(rec.charId), systemContent);
+            } catch (e) { console.warn('[cloudDelay] surfFallback failed:', e?.message); }
             const messages = [
                 { role: 'system', content: systemContent },
                 { role: 'user', content: '请开始回复。' },

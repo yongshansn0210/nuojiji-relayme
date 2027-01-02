@@ -24,6 +24,7 @@ import {
     recordCloudProactiveSend,
 } from './paceControl.js';
 import { prepareLifeSparks, recordSparkFeedback } from './lifeSparkEngine.js';
+import { fillMissingSurfVars } from './surfFallback.js';
 
 // 把滑窗消息渲染成转录文本（喂进 promptTemplate 的 {{RECENT_MESSAGES}}）
 // 🧭 誰 / 何時：用真名（角色標 (you)）+ 時間章（關閉時間感知不帶；自定義時間帶劇情時間）。
@@ -338,6 +339,10 @@ export async function runProactiveTick(env) {
             // 🎲 隨機槽（隨機心聲預設 / 預設隨機頭部）：每次生成各抽一段，抽中哪段隨 outbox 帶回手機
             const { text: slotted, picks: randomPicks } = renderRandomSlots(timedTemplate, rec.randomSlots, rec.lastRandomPicks);
             let systemContent = fillTemplate(slotted, { transcript, reason: verdict.reason, memory });
+            // 🌊 冲浪口袋/追更日记云端兜底（严格缺了才补，手机已写入则 0ms 跳过不重复）
+            try {
+                systemContent = await fillMissingSurfVars(env, String(rec.charId), systemContent);
+            } catch (e) { console.warn('[proactive] surfFallback failed:', e?.message); }
             // ⏰ 承诺到点：追加手机端拼好的「到点兑现」指令段（与本地后台主动同一份措辞）
             if (commit?.block) systemContent += `\n\n${renderTimeTokens(commit.block, rec.timeSpec, now, rec.lastInteractionAt || 0)}`;
             // ✨ 每日动态关键词 + 职业/日常随机灵感签 + 长期进行中事件（仅非承诺主动附加，4h 自行挑 0~1 条）
