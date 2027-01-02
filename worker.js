@@ -36,6 +36,7 @@ function jsonResp(data, status = 200) {
 }
 
 const CLIENT_BUSY_TTL_MS = 150_000; // 2.5 min rolling pause while user is in Nuojiji or on a voice call
+const NOTIFY_DELAY_MS = 60_000; // 延迟 60 秒再向小仓鼠上报新消息：配合糯叽机 1 分钟检查，给拉取+打字留足缓冲，且人在前台时不弹窗
 
 async function handleUnreadSummary(request, env) {
     if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
@@ -142,6 +143,8 @@ async function handleUnreadSummary(request, env) {
     const sigParts = [];
 
     for (const m of merged.values()) {
+        if (fg) continue;
+        if (m.ts > 0 && (now - m.ts) < NOTIFY_DELAY_MS) continue;
         count++;
         messageCount += m.bubbles;
         contacts.add(m.contactKey);
