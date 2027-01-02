@@ -4,6 +4,7 @@ import { createApp } from './src/app.js';
 import { createD1KvAdapter } from './src/store/d1KvAdapter.js';
 import { createProactiveStore, PROACTIVE_WINDOW_CAP } from './src/store/proactiveStore.js';
 import { runProactiveTick, shouldRunTickNow } from './src/proactive/tick.js';
+import { runDelayedReplyTick, getDelayStatus, updateDelayConfig } from './src/proactive/cloudDelayReply.js';
 import { runMomentsTick } from './src/moments/momentsTick.js';
 import { runJobsTick } from './src/jobs/jobsTick.js';
 import { upsertVectorChunks, searchCloudVectorsByQuery } from './src/proactive/cloudVectorMemory.js';
@@ -235,10 +236,24 @@ export default {
         if (url.pathname.startsWith('/api/vec/')) {
             return handleVecApi(request, env, url.pathname);
         }
+        if (url.pathname === '/api/delay/status' && request.method === 'GET') {
+            if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+            return jsonResp(await getDelayStatus(withD1Outbox(env)));
+        }
+        if (url.pathname === '/api/delay/config' && request.method === 'POST') {
+            if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+            let body = {};
+            try { body = await request.json(); } catch { return jsonResp({ ok: false, error: 'invalid json' }, 400); }
+            return jsonResp(await updateDelayConfig(withD1Outbox(env), body));
+        }
         return app.fetch(request, withD1Outbox(env), ctx);
     },
     async scheduled(event, env, ctx) {
         const e = withD1Outbox(env);
+        // ⏱️ 每分钟检查一次云端无感延迟回复（仅 1 次轻量 D1 查询，无到期任务 2ms 返回）
+        ctx.waitUntil((async () => {
+            await runDelayedReplyTick(e);
+        })().catch((err) => console.error('[scheduled] delayed reply tick failed:', err?.message)));
         ctx.waitUntil((async () => {
             if (!(await shouldRunTickNow(e, event?.scheduledTime))) return;
             await runProactiveTick(e);

@@ -27,6 +27,7 @@ import { registerNoticeRoutes } from './push/noticeRoutes.js';
 import { normalizeSendCap, normalizeSendTimes } from './proactive/sendCap.js';
 import { mergeIncomingWindow } from './proactive/windowMerge.js';
 import { archiveEvictedMessages } from './proactive/cloudVectorMemory.js';
+import { syncDelayedReplyOnMessages, cancelDelayedReply } from './proactive/cloudDelayReply.js';
 import { normalizeRandomSlots } from './util/randomSlots.js';
 
 const VERSION = '1.3.1';
@@ -158,6 +159,10 @@ export function createApp() {
         }
 
         const { outbox, sub } = await getStores(c.env);
+        // ⏱️ 用户手动点了「回复」→ 立刻取消同一角色的云端延迟回复单，防止重复回复两条
+        if (meta?.charId != null && meta?.userId != null) {
+            await cancelDelayedReply(c.env, inboxId, String(meta.userId), String(meta.charId)).catch(() => {});
+        }
 
         // 幂等：同 requestId 在 TTL 内只处理一次。
         //   H4 修：命中幂等时，若 outbox 里那条结果还在（未被 ack 删）→ 直接【返回它】，让手机端拿到内容；
@@ -495,7 +500,14 @@ export function createApp() {
             // 🎲 隨機槽（隨機心聲預設 / 預設隨機頭部）：每次生成各抽一段；保住上次抽中的，換模板也不連抽同一段
             randomSlots: normalizeRandomSlots(randomSlots),
             lastRandomPicks: prevRec?.lastRandomPicks || null,
+            // ⏱️ 保留云端延迟回复配置与处理游标，不被手机端重新注册清掉
+            ...(prevRec?.cloudDelay ? { cloudDelay: prevRec.cloudDelay } : {}),
+            ...(prevRec?.lastCloudDelayHandledTs ? { lastCloudDelayHandledTs: prevRec.lastCloudDelayHandledTs } : {}),
         });
+        if (prevRec?.cloudDelay?.enabled) {
+            const delayRec = { ...prevRec, inboxId, userId: String(userId), charId: String(charId) };
+            await syncDelayedReplyOnMessages(c.env, delayRec, merged.recentMessages).catch(() => {});
+        }
         return c.json({ ok: true });
     });
 
@@ -552,6 +564,10 @@ export function createApp() {
         if (sendCap !== undefined) { patch.sendCap = normalizeSendCap(sendCap); patch.appSends = normalizeSendTimes(appSends); }
         const ok = await proactive.patch(inboxId, String(userId), String(charId), patch);
         if (!ok) return c.json({ error: 'pair not registered' }, 404);
+        // ⏱️ 云端无感延迟回复：最新消息是用户发的则安排随机延迟回复，是角色发的则取消待发单
+        if (Array.isArray(recentMessages) && existing?.cloudDelay?.enabled) {
+            await syncDelayedReplyOnMessages(c.env, existing, patch.recentMessages).catch(() => {});
+        }
         return c.json({ ok: true });
     });
 
