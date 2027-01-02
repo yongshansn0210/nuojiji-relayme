@@ -92,6 +92,80 @@ export async function cancelDelayedReply(env, inboxId, userId, charId) {
     }
 }
 
+/**
+ * 按「性格 + 心情 + 热聊度 + 当下作息/是否睡觉」动态估算自然回复延迟（始终落在 [minMin, maxMin] 内）。
+ * - 刚聊热（距上轮角色回复 < 6 分钟）：手机在手边，偏向快回（1~10 分钟居多）
+ * - 普通清醒时段：自然中速（偏向区间前 15%~45%，偶尔忙一下拖到后半段）
+ * - 睡眠/免打扰时段（quietHours）：偏慢（偏向区间后 55%~95%，模拟迷糊醒来摸手机）
+ * - 性格/心情加成：proactiveProfile.threshold 越低、pendingQuestion 权重越高、moodIntensity 越浓 → 越倾向早回
+ */
+export function computeHumanDelayMinutes(rec, cfg, now, lastUserTs) {
+    const minMin = cfg.minMin;
+    const maxMin = cfg.maxMin;
+    const span = Math.max(0, maxMin - minMin);
+    if (span <= 0) return { delayMin: minMin, bucket: 'fixed' };
+
+    const qh = rec?.quietHours || rec?.proactiveProfile?.quietHours || null;
+    const hour = resolveLocalHour({
+        now,
+        charUtcOffsetSeconds: rec?.charUtcOffsetSeconds ?? null,
+        userUtcOffsetSeconds: (typeof rec?.timeSpec?.userUtcOffsetSeconds === 'number')
+            ? rec.timeSpec.userUtcOffsetSeconds : null,
+    });
+    const inQuiet = isInQuietHours(qh, hour);
+
+    // 找最近一条角色自己发的消息时间，判断是不是刚聊得正热
+    let lastCharTs = 0;
+    const msgs = Array.isArray(rec?.recentMessages) ? rec.recentMessages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m && !isUserMessage(m) && m.type !== 'state') {
+            lastCharTs = parseMsgTs(m);
+            break;
+        }
+    }
+    const sinceCharMin = lastCharTs > 0 ? Math.max(0, (lastUserTs - lastCharTs) / 60_000) : 999;
+
+    // 性格与心情因子（0.65 ~ 1.25，越小回得越快）
+    const profile = rec?.proactiveProfile || {};
+    const threshold = Number.isFinite(Number(profile.threshold)) ? Number(profile.threshold) : 0.5;
+    const pendingW = Number.isFinite(Number(profile.weights?.pendingQuestion)) ? Number(profile.weights.pendingQuestion) : 0.35;
+    const mood = Number.isFinite(Number(rec?.lifeState?.moodIntensity)) ? Number(rec.lifeState.moodIntensity) : 0.5;
+    const eagerness = Math.max(0.68, Math.min(1.22,
+        1.0 + (threshold - 0.5) * 0.7 - (pendingW - 0.35) * 0.45 - (mood - 0.5) * 0.25
+    ));
+
+    // 用两个随机数相乘形成偏态分布（自然贴近真人：多数快/中速，少数真在忙拖久一点）
+    const u1 = Math.random();
+    const u2 = Math.random();
+    let ratio;
+    let bucket;
+
+    if (inQuiet) {
+        // 睡眠时段：大概率偏慢（55%~98%），小概率正好醒着看手机（20%~45%）
+        bucket = 'quiet_hours';
+        ratio = Math.random() < 0.15 ? (0.18 + u1 * 0.28) : (0.55 + Math.max(u1, u2) * 0.43);
+    } else if (sinceCharMin <= 6) {
+        // 刚聊热：手机在手里，75% 概率 1~10 分钟内快回，25% 临时有事走开一会儿
+        bucket = 'hot_chat';
+        ratio = Math.random() < 0.75 ? (u1 * u2 * 0.22) : (0.18 + u1 * 0.45);
+    } else if (sinceCharMin <= 30) {
+        // 刚聊完不久：中快节奏
+        bucket = 'warm_chat';
+        ratio = (u1 * u2 * 0.55 + u1 * 0.15) * eagerness;
+    } else {
+        // 隔了一阵突然找他：看当下忙不忙（多数 10%~55%，少数真忙到 60%~98%）
+        bucket = 'normal';
+        ratio = Math.random() < 0.22
+            ? (0.55 + u1 * 0.43)
+            : ((u1 * 0.45 + u1 * u2 * 0.35) * eagerness);
+    }
+
+    ratio = Math.max(0, Math.min(1, ratio));
+    const delayMin = Number((minMin + ratio * span).toFixed(1));
+    return { delayMin, bucket, hour, eagerness: Number(eagerness.toFixed(2)) };
+}
+
 export async function syncDelayedReplyOnMessages(env, rec, recentMessages) {
     if (!env?.OUTBOX || !rec?.inboxId || rec.userId == null || rec.charId == null) return null;
     const cfg = normalizeCloudDelay(rec.cloudDelay);
@@ -137,8 +211,8 @@ export async function syncDelayedReplyOnMessages(env, rec, recentMessages) {
         return { action: 'extended', dueAt: nextDue };
     }
 
-    const span = Math.max(0, cfg.maxMin - cfg.minMin);
-    const delayMin = cfg.minMin + Math.random() * span;
+    const recWithMsgs = { ...rec, recentMessages };
+    const { delayMin, bucket, hour, eagerness } = computeHumanDelayMinutes(recWithMsgs, cfg, now, lastUserTs);
     const dueAt = Math.max(now + MIN_GRACE_AFTER_USER_MS, lastUserTs + Math.round(delayMin * 60_000));
     const ticket = {
         pairKey: makePairKey(rec.inboxId, rec.userId, rec.charId),
@@ -148,11 +222,14 @@ export async function syncDelayedReplyOnMessages(env, rec, recentMessages) {
         latestUserTs: lastUserTs,
         scheduledAt: now,
         dueAt,
-        delayMin: Number(delayMin.toFixed(1)),
+        delayMin,
+        bucket,
+        hour,
+        eagerness,
         retries: 0,
     };
     await env.OUTBOX.put(k, JSON.stringify(ticket), { expirationTtl: DELAY_TICKET_TTL_SEC });
-    return { action: 'scheduled', dueAt, delayMin: ticket.delayMin };
+    return { action: 'scheduled', dueAt, delayMin, bucket };
 }
 
 function fillTemplate(template, { transcript, reason, memory }) {
