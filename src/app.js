@@ -28,6 +28,7 @@ import { normalizeSendCap, normalizeSendTimes } from './proactive/sendCap.js';
 import { mergeIncomingWindow } from './proactive/windowMerge.js';
 import { archiveEvictedMessages } from './proactive/cloudVectorMemory.js';
 import { syncDelayedReplyOnMessages, cancelDelayedReply } from './proactive/cloudDelayReply.js';
+import { preserveCloudLifeState, syncCloudUnansweredOnMessages } from './proactive/paceControl.js';
 import { normalizeRandomSlots } from './util/randomSlots.js';
 
 const VERSION = '1.3.1';
@@ -467,9 +468,11 @@ export function createApp() {
             || (!proactiveProfile && prevProfile.source === 'manual_override')
         ));
         const mergedProfile = keepPrevProfile ? prevProfile : (proactiveProfile || null);
-        const mergedLifeState = lifeState && typeof lifeState === 'object'
-            ? (keepPrevProfile ? { ...lifeState, proactiveProfile: mergedProfile } : lifeState)
-            : (keepPrevProfile ? { proactiveProfile: mergedProfile } : {});
+        const baseLifeState = preserveCloudLifeState(prevRec, lifeState);
+        const mergedLifeState = keepPrevProfile
+            ? { ...baseLifeState, proactiveProfile: mergedProfile }
+            : baseLifeState;
+        const mergedUnanswered = syncCloudUnansweredOnMessages(prevRec, merged.recentMessages, nowMs());
         await proactive.upsert({
             inboxId, userId: String(userId), charId: String(charId),
             mode: mode === 'interval' ? 'interval' : 'impulse',
@@ -500,9 +503,11 @@ export function createApp() {
             // 🎲 隨機槽（隨機心聲預設 / 預設隨機頭部）：每次生成各抽一段；保住上次抽中的，換模板也不連抽同一段
             randomSlots: normalizeRandomSlots(randomSlots),
             lastRandomPicks: prevRec?.lastRandomPicks || null,
-            // ⏱️ 保留云端延迟回复配置与处理游标，不被手机端重新注册清掉
+            // ⏱️ 保留云端延迟回复、动态忙闲节奏与未回复阶梯计数，不被手机端重新注册清掉
             ...(prevRec?.cloudDelay ? { cloudDelay: prevRec.cloudDelay } : {}),
             ...(prevRec?.lastCloudDelayHandledTs ? { lastCloudDelayHandledTs: prevRec.lastCloudDelayHandledTs } : {}),
+            ...(prevRec?.cloudPace ? { cloudPace: prevRec.cloudPace } : {}),
+            cloudUnanswered: mergedUnanswered,
         });
         if (prevRec?.cloudDelay?.enabled) {
             const delayRec = { ...prevRec, inboxId, userId: String(userId), charId: String(charId) };
@@ -537,12 +542,13 @@ export function createApp() {
         const { proactive } = await getStores(c.env);
         const patch = {};
         // 💬 微信 / iMessage 聊天直接寫進後端滑窗；手機若還沒拉回那段就推舊窗口 → 合併，不讓它被蓋掉、互動時間也不倒退
-        const existing = (Array.isArray(recentMessages) || typeof lastInteractionAt === 'number')
+        const existing = (Array.isArray(recentMessages) || typeof lastInteractionAt === 'number' || lifeState)
             ? await proactive.get(inboxId, String(userId), String(charId)).catch(() => null) : null;
         if (Array.isArray(recentMessages)) {
             const merged = mergeIncomingWindow(existing, recentMessages, lastInteractionAt);
             patch.recentMessages = merged.recentMessages;
             patch.lastInteractionAt = merged.lastInteractionAt;
+            patch.cloudUnanswered = syncCloudUnansweredOnMessages(existing, merged.recentMessages, nowMs());
             if (merged.evicted?.length) {
                 const bg = archiveEvictedMessages(c.env, String(charId), merged.evicted);
                 if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(bg);
@@ -550,7 +556,7 @@ export function createApp() {
         } else if (typeof lastInteractionAt === 'number') {
             patch.lastInteractionAt = Math.max(lastInteractionAt, Number(existing?.bridgeInteractionAt) || 0);
         }
-        if (lifeState) patch.lifeState = lifeState;
+        if (lifeState) patch.lifeState = preserveCloudLifeState(existing, lifeState);
         // 🧠 手机端每次往来重建的「与前台同质量」prompt（含最新记忆/总结/世界书/日历）→ patch 覆盖旧模板，
         //    根治后端代理主动消息上下文不即时。timeSpec 同步刷新（角色名/时段表/异地 offset 可能变）。
         if (typeof promptTemplate === 'string' && promptTemplate) {

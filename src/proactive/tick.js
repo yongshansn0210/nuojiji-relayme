@@ -17,6 +17,12 @@ import { createKvStore } from '../store/kvStore.js';
 import { readTickMinutes, DEFAULT_TICK_MINUTES } from './tickConfig.js';
 import { weatherOccasion } from './weatherWatch.js';
 import { renderRandomSlots } from '../util/randomSlots.js';
+import {
+    RELAY_PACE_PROMPT,
+    extractAndStripRelayPace,
+    checkProactivePaceGate,
+    recordCloudProactiveSend,
+} from './paceControl.js';
 
 // 把滑窗消息渲染成转录文本（喂进 promptTemplate 的 {{RECENT_MESSAGES}}）
 // 🧭 誰 / 何時：用真名（角色標 (you)）+ 時間章（關閉時間感知不帶；自定義時間帶劇情時間）。
@@ -83,8 +89,6 @@ const TICK_WALL_BUDGET_MS = 25_000;
 //    只留 1 分钟下限：手机端后台循环本来就每分钟评估一次，同时防重叠 tick 对同一对双发。
 //    想少收由用户自己的「一段时间内最多几次」上限管。
 const PAIR_MIN_GAP_MS = 60 * 1000;
-// 刚聊完或刚发完延迟回复后的自然留白期（15 分钟）：防止延迟回复/手动回复刚结束 1-2 分钟内云端主动突然冷启动插话
-const POST_INTERACTION_GRACE_MS = 15 * 60 * 1000;
 function pairCooldownMs(rec) {
     if (rec?.mode === 'interval') return Math.max(PAIR_MIN_GAP_MS, intervalToMs(rec.interval, rec.intervalUnit));
     return PAIR_MIN_GAP_MS;
@@ -206,14 +210,11 @@ export async function runProactiveTick(env) {
             }
             const cooldownMs = pairCooldownMs(rec);
             if (!commit && rec.lastFiredAt && (now - rec.lastFiredAt) < cooldownMs) continue;
-            // 刚互动过 / 刚延迟回复完 15 分钟内不冷不丁再发一条主动消息（到点承诺除外）
+            // 🛡️ 云端未回复三阶梯冷却（10分 → 30分 → 第 3 次未回硬停发直到用户回复）+ 4h 动态忙闲节奏
+            let paceGate = { allowed: true, count: 0, paceMode: 'normal', paceBias: 0 };
             if (!commit) {
-                const latestActivityAt = Math.max(
-                    Number(rec.lastInteractionAt) || 0,
-                    windowLatestAt(rec.recentMessages) || 0,
-                    Number(rec.lifeState?.lastProactiveSentAt) || 0
-                );
-                if (latestActivityAt > 0 && (now - latestActivityAt) < POST_INTERACTION_GRACE_MS) continue;
+                paceGate = checkProactivePaceGate(rec, now);
+                if (!paceGate.allowed) continue;
             }
             // 🔢 用户设的「一段时间内最多主动几次」：窗口内已发满 → 不管冲动值 / 承诺，先憋着
             if (isSendCapReached(rec, now)) continue;
@@ -247,9 +248,10 @@ export async function runProactiveTick(env) {
                     lastInteractionAt: rec.lastInteractionAt || 0,
                     scheduleCtx: null, // 设备专属，后端无
                     intensity: rec.intensity || 'normal',
-                    unansweredStreak: (rec.lifeState && rec.lifeState.unansweredStreak) || 0,
+                    // 以云端独立计数为主，不受手机端旧快照回档影响（已通过 10分→30分→硬停发三阶梯检查）
+                    unansweredStreak: Math.max(0, Math.min(1, paceGate.count - 1)),
                     proactiveEnabledAt: rec.proactiveEnabledAt || 0,
-                    proactiveBias: rec.proactiveBias || 0,
+                    proactiveBias: (rec.proactiveBias || 0) + (paceGate.paceBias || 0),
                     tickMs: tickMinutes * 60_000,
                     userActiveAt: 0, // 设备专属信号，后端默认 0
                     charUtcOffsetSeconds: rec.charUtcOffsetSeconds ?? null,
@@ -337,6 +339,7 @@ export async function runProactiveTick(env) {
             let systemContent = fillTemplate(slotted, { transcript, reason: verdict.reason, memory });
             // ⏰ 承诺到点：追加手机端拼好的「到点兑现」指令段（与本地后台主动同一份措辞）
             if (commit?.block) systemContent += `\n\n${renderTimeTokens(commit.block, rec.timeSpec, now, rec.lastInteractionAt || 0)}`;
+            systemContent += RELAY_PACE_PROMPT;
             // ⚠️ 必须追加一条 user 占位（与 APP 本地路径 useAIRespond.js 的「请开始回复。」对齐）：
             //    只有 system 一条时，OpenAI/Claude 能跑，但走 gemini 反代（OpenAI→Gemini 转译）时
             //    system 会被塞进 systemInstruction、不进 contents，导致 contents 为空 → 代理报
@@ -361,6 +364,14 @@ export async function runProactiveTick(env) {
                 await proactive.claimFire(rec.inboxId, rec.userId, rec.charId, failMark);
                 console.warn('[proactive] generation failed, short cooldown 5min:', error);
                 continue;
+            }
+
+            // 剥离模型末尾的隐藏节奏标记 {"t":"relay_pace",...}，绝不进入气泡/推送
+            let nextPace = null;
+            if (content) {
+                const extracted = extractAndStripRelayPace(content, now);
+                content = extracted.content;
+                nextPace = extracted.pace;
             }
 
             const requestId = `proactive_${rec.userId}_${rec.charId}_${now}`;
@@ -417,15 +428,14 @@ export async function runProactiveTick(env) {
             //    streak 清 0 并覆盖整份 lifeState）。streak 是真人模式防轰炸的核心闸门
             //    （>=streakHardCap 硬跳过 + 每级降低 impulse 分），后端不自增 → 闸门永远失效 →
             //    user 一直不回时反复主动 = 重复消息。仅 impulse 模式自增（interval 模式不看 streak）。
-            const prevStreak = (ls.unansweredStreak || 0);
-            const nextStreak = (rec.mode === 'interval') ? prevStreak : prevStreak + 1;
+            const nextUnanswered = recordCloudProactiveSend(rec, now);
             await proactive.patch(rec.inboxId, rec.userId, rec.charId, {
                 ...(commit ? { commitments: (rec.commitments || []).filter(c => c.id !== commit.id) } : {}),
-                lifeState: { ...ls, lastImpulseAt: now, lastProactiveSentAt: now, unansweredStreak: nextStreak },
+                lifeState: { ...ls, lastImpulseAt: now, lastProactiveSentAt: now, unansweredStreak: nextUnanswered.count },
                 recentMessages: nextWindow,
-                // 🕒 自己刚发完 → lastInteractionAt 也推进到现在，否则「距上次多久」一直从旧时间算，
-                //    下次 tick 会以为隔了很久（其实自己刚发过）→ 误触发频繁主动 / since 文本失真。
                 lastInteractionAt: now,
+                cloudUnanswered: nextUnanswered,
+                ...(nextPace ? { cloudPace: nextPace } : {}),
                 ...(nextCapSends(rec, now) ? { capSends: nextCapSends(rec, now) } : {}),
                 ...(Object.keys(randomPicks).length ? { lastRandomPicks: { ...(rec.lastRandomPicks || {}), ...randomPicks } } : {}),
             });

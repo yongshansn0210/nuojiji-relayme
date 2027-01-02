@@ -20,6 +20,12 @@ import { renderRandomSlots } from '../util/randomSlots.js';
 import { runGeneration } from '../ai/aiCaller.js';
 import { dispatchPush } from '../push/pushSender.js';
 import { nowMs, extractPushBodies } from '../util/ids.js';
+import {
+    RELAY_PACE_PROMPT,
+    extractAndStripRelayPace,
+    resolveEffectivePace,
+    recordCloudDelaySend,
+} from './paceControl.js';
 
 const DELAY_KEY_PREFIX = 'delay:';
 const DELAY_TICKET_TTL_SEC = 12 * 3600;
@@ -138,6 +144,7 @@ export function computeHumanDelayMinutes(rec, cfg, now, lastUserTs) {
     // 用两个随机数相乘形成偏态分布（自然贴近真人：多数快/中速，少数真在忙拖久一点）
     const u1 = Math.random();
     const u2 = Math.random();
+    const paceMode = resolveEffectivePace(rec?.cloudPace, now);
     let ratio;
     let bucket;
 
@@ -145,10 +152,14 @@ export function computeHumanDelayMinutes(rec, cfg, now, lastUserTs) {
         // 睡眠时段：大概率偏慢（55%~98%），小概率正好醒着看手机（20%~45%）
         bucket = 'quiet_hours';
         ratio = Math.random() < 0.15 ? (0.18 + u1 * 0.28) : (0.55 + Math.max(u1, u2) * 0.43);
-    } else if (sinceCharMin <= 6) {
-        // 刚聊热：手机在手里，75% 概率 1~10 分钟内快回，25% 临时有事走开一会儿
+    } else if (paceMode === 'busy') {
+        // 刚说过在忙/录音/出门/陪家人：大幅偏向慢回（45%~95%），偶尔忙里偷闲看一眼（15%~35%）
+        bucket = 'busy_pace';
+        ratio = Math.random() < 0.15 ? (0.15 + u1 * 0.20) : (0.45 + Math.max(u1, u2) * 0.50);
+    } else if (paceMode === 'hot' || sinceCharMin <= 6) {
+        // 刚聊热：手机在手里，78% 概率 1~10 分钟内快回，22% 临时有事走开一会儿
         bucket = 'hot_chat';
-        ratio = Math.random() < 0.75 ? (u1 * u2 * 0.22) : (0.18 + u1 * 0.45);
+        ratio = Math.random() < 0.78 ? (u1 * u2 * 0.20) : (0.18 + u1 * 0.42);
     } else if (sinceCharMin <= 30) {
         // 刚聊完不久：中快节奏
         bucket = 'warm_chat';
@@ -163,7 +174,7 @@ export function computeHumanDelayMinutes(rec, cfg, now, lastUserTs) {
 
     ratio = Math.max(0, Math.min(1, ratio));
     const delayMin = Number((minMin + ratio * span).toFixed(1));
-    return { delayMin, bucket, hour, eagerness: Number(eagerness.toFixed(2)) };
+    return { delayMin, bucket, paceMode, hour, eagerness: Number(eagerness.toFixed(2)) };
 }
 
 export async function syncDelayedReplyOnMessages(env, rec, recentMessages) {
@@ -349,7 +360,7 @@ export async function runDelayedReplyTick(env) {
             const timedTemplate = renderTimeTokens(rec.promptTemplate, rec.timeSpec, now, rec.lastInteractionAt || 0);
             const { text: slotted, picks: randomPicks } = renderRandomSlots(timedTemplate, rec.randomSlots, rec.lastRandomPicks);
             const reason = '对方刚才给你发了新消息，你隔了一会儿看到手机后自然回复对方最新说的话（直接顺着对方刚发的消息自然接话，不要当成久未联系主动搭话）';
-            const systemContent = fillTemplate(slotted, { transcript, reason, memory });
+            const systemContent = fillTemplate(slotted, { transcript, reason, memory }) + RELAY_PACE_PROMPT;
             const messages = [
                 { role: 'system', content: systemContent },
                 { role: 'user', content: '请开始回复。' },
@@ -374,6 +385,10 @@ export async function runDelayedReplyTick(env) {
                 console.warn('[cloudDelay] generation failed:', error || 'empty');
                 continue;
             }
+
+            // 剥离模型末尾的隐藏节奏标记 {"t":"relay_pace",...}，绝不进入气泡/推送
+            const { content: cleanContent, pace: nextPace } = extractAndStripRelayPace(content, now);
+            content = cleanContent;
 
             const requestId = `delay_${rec.userId}_${rec.charId}_${now}`;
             const item = {
@@ -414,12 +429,14 @@ export async function runDelayedReplyTick(env) {
                     ...ls,
                     lastImpulseAt: now,
                     lastProactiveSentAt: now,
-                    unansweredStreak: 0,
+                    unansweredStreak: 1,
                     pendingUserQuestion: false,
                 },
                 recentMessages: nextWindow,
                 lastInteractionAt: now,
                 lastCloudDelayHandledTs: latestUserTs,
+                cloudUnanswered: recordCloudDelaySend(latestUserTs, now),
+                ...(nextPace ? { cloudPace: nextPace } : {}),
                 ...(Object.keys(randomPicks).length ? { lastRandomPicks: { ...(rec.lastRandomPicks || {}), ...randomPicks } } : {}),
             });
             // 同步刷新主动消息发射槽，防止云端延迟回复刚发完 1-2 分钟内又被主动 tick 撞车连发
@@ -481,6 +498,8 @@ export async function getDelayStatus(env) {
             charId: r.charId,
             charName: r.timeSpec?.charName || null,
             cloudDelay: r.cloudDelay || null,
+            cloudPace: r.cloudPace || null,
+            cloudUnanswered: r.cloudUnanswered || null,
             lastCloudDelayHandledTs: r.lastCloudDelayHandledTs || 0,
         })),
         pending,
