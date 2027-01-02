@@ -16,10 +16,12 @@ export const RELAY_PACE_PROMPT = [
     '',
     '【云端节奏内部状态标记（仅中继后台解析，发送前自动剥离，绝不会展示给用户）】',
     '在你输出完所有正常回复 JSON 行之后，请在最后单独追加一行 JSON，根据你刚说的话与当下剧情自行判断接下来的联系节奏：',
-    '{"t":"relay_pace","mode":"hot|normal|busy","busyMin":0}',
+    '{"t":"relay_pace","mode":"hot|normal|busy","busyMin":0,"usedSpark":"","doneArc":""}',
     '- "hot"：刚刚聊得很热、撒娇黏人或意犹未尽，很想快点回复或隔一会儿继续找对方。',
     '- "normal"：普通轻松的日常聊天，不急也不忙。',
     '- "busy"：刚刚提到接下来要去忙、录音、工作、学习、出门、陪家人、洗澡或准备睡觉，busyMin 填预计忙多久的分钟数（30~360，其余模式填 0）。',
+    '- "usedSpark"：若本轮采用了上面某条灵感签，填其方括号里的 id，否则留空 ""。',
+    '- "doneArc"：若对话中已明确交代某个长期进行中事项彻底结束/上线/杀青，填其 id，否则留空 ""。',
 ].join('\n');
 
 function parseMsgTs(m) {
@@ -50,6 +52,8 @@ export function normalizePaceObj(raw, now = Date.now()) {
         mode,
         busyMin,
         busyUntil: mode === 'busy' ? now + busyMin * 60_000 : 0,
+        usedSpark: typeof raw.usedSpark === 'string' ? raw.usedSpark.trim() : '',
+        doneArc: typeof raw.doneArc === 'string' ? raw.doneArc.trim() : '',
         updatedAt: now,
     };
 }

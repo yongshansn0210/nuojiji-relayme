@@ -5,6 +5,7 @@ import { createD1KvAdapter } from './src/store/d1KvAdapter.js';
 import { createProactiveStore, PROACTIVE_WINDOW_CAP } from './src/store/proactiveStore.js';
 import { runProactiveTick, shouldRunTickNow } from './src/proactive/tick.js';
 import { runDelayedReplyTick, getDelayStatus, updateDelayConfig } from './src/proactive/cloudDelayReply.js';
+import { getSparksStatus, manageSparkArc } from './src/proactive/lifeSparkEngine.js';
 import { runMomentsTick } from './src/moments/momentsTick.js';
 import { runJobsTick } from './src/jobs/jobsTick.js';
 import { upsertVectorChunks, searchCloudVectorsByQuery } from './src/proactive/cloudVectorMemory.js';
@@ -248,6 +249,19 @@ export default {
             let body = {};
             try { body = await request.json(); } catch { return jsonResp({ ok: false, error: 'invalid json' }, 400); }
             return jsonResp(await updateDelayConfig(withD1Outbox(env), body));
+        }
+        if (url.pathname === '/api/sparks/status' && request.method === 'GET') {
+            if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+            const e = withD1Outbox(env);
+            const proactive = await createProactiveStore(e);
+            const pairs = await proactive.listEnabled();
+            return jsonResp(await getSparksStatus(e, pairs));
+        }
+        if (url.pathname === '/api/sparks/arc' && request.method === 'POST') {
+            if (!checkAuth(request, env)) return jsonResp({ ok: false, error: 'unauthorized' }, 401);
+            let body = {};
+            try { body = await request.json(); } catch { return jsonResp({ ok: false, error: 'invalid json' }, 400); }
+            return jsonResp(await manageSparkArc(withD1Outbox(env), body));
         }
         return app.fetch(request, withD1Outbox(env), ctx);
     },

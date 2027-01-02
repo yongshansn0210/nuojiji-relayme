@@ -23,6 +23,7 @@ import {
     checkProactivePaceGate,
     recordCloudProactiveSend,
 } from './paceControl.js';
+import { prepareLifeSparks, recordSparkFeedback } from './lifeSparkEngine.js';
 
 // 把滑窗消息渲染成转录文本（喂进 promptTemplate 的 {{RECENT_MESSAGES}}）
 // 🧭 誰 / 何時：用真名（角色標 (you)）+ 時間章（關閉時間感知不帶；自定義時間帶劇情時間）。
@@ -339,6 +340,13 @@ export async function runProactiveTick(env) {
             let systemContent = fillTemplate(slotted, { transcript, reason: verdict.reason, memory });
             // ⏰ 承诺到点：追加手机端拼好的「到点兑现」指令段（与本地后台主动同一份措辞）
             if (commit?.block) systemContent += `\n\n${renderTimeTokens(commit.block, rec.timeSpec, now, rec.lastInteractionAt || 0)}`;
+            // ✨ 每日动态关键词 + 职业/日常随机灵感签 + 长期进行中事件（仅非承诺主动附加，4h 自行挑 0~1 条）
+            if (!commit) {
+                try {
+                    const spark = await prepareLifeSparks(env, rec, { mode: 'proactive', now });
+                    if (spark?.promptBlock) systemContent += spark.promptBlock;
+                } catch (e) { console.warn('[proactive] lifeSpark failed:', e?.message); }
+            }
             systemContent += RELAY_PACE_PROMPT;
             // ⚠️ 必须追加一条 user 占位（与 APP 本地路径 useAIRespond.js 的「请开始回复。」对齐）：
             //    只有 system 一条时，OpenAI/Claude 能跑，但走 gemini 反代（OpenAI→Gemini 转译）时
@@ -372,6 +380,9 @@ export async function runProactiveTick(env) {
                 const extracted = extractAndStripRelayPace(content, now);
                 content = extracted.content;
                 nextPace = extracted.pace;
+                if (nextPace && (nextPace.usedSpark || nextPace.doneArc)) {
+                    await recordSparkFeedback(env, String(rec.charId), nextPace, now).catch(() => {});
+                }
             }
 
             const requestId = `proactive_${rec.userId}_${rec.charId}_${now}`;

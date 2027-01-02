@@ -26,6 +26,7 @@ import {
     resolveEffectivePace,
     recordCloudDelaySend,
 } from './paceControl.js';
+import { prepareLifeSparks, recordSparkFeedback } from './lifeSparkEngine.js';
 
 const DELAY_KEY_PREFIX = 'delay:';
 const DELAY_TICKET_TTL_SEC = 12 * 3600;
@@ -360,7 +361,12 @@ export async function runDelayedReplyTick(env) {
             const timedTemplate = renderTimeTokens(rec.promptTemplate, rec.timeSpec, now, rec.lastInteractionAt || 0);
             const { text: slotted, picks: randomPicks } = renderRandomSlots(timedTemplate, rec.randomSlots, rec.lastRandomPicks);
             const reason = '对方刚才给你发了新消息，你隔了一会儿看到手机后自然回复对方最新说的话（直接顺着对方刚发的消息自然接话，不要当成久未联系主动搭话）';
-            const systemContent = fillTemplate(slotted, { transcript, reason, memory }) + RELAY_PACE_PROMPT;
+            let arcBlock = '';
+            try {
+                const sp = await prepareLifeSparks(env, rec, { mode: 'delay', now });
+                arcBlock = sp?.promptBlock || '';
+            } catch (e) { console.warn('[cloudDelay] lifeSpark arc failed:', e?.message); }
+            const systemContent = fillTemplate(slotted, { transcript, reason, memory }) + arcBlock + RELAY_PACE_PROMPT;
             const messages = [
                 { role: 'system', content: systemContent },
                 { role: 'user', content: '请开始回复。' },
@@ -389,6 +395,9 @@ export async function runDelayedReplyTick(env) {
             // 剥离模型末尾的隐藏节奏标记 {"t":"relay_pace",...}，绝不进入气泡/推送
             const { content: cleanContent, pace: nextPace } = extractAndStripRelayPace(content, now);
             content = cleanContent;
+            if (nextPace && (nextPace.usedSpark || nextPace.doneArc)) {
+                await recordSparkFeedback(env, String(rec.charId), nextPace, now).catch(() => {});
+            }
 
             const requestId = `delay_${rec.userId}_${rec.charId}_${now}`;
             const item = {
