@@ -455,11 +455,21 @@ export function createApp() {
         const merged = mergeIncomingWindow(
             prevRec,
             Array.isArray(recentMessages) ? recentMessages : [], lastInteractionAt || 0);
+        // 🛡️ 云端主动画像若 derivedAt 更新（例如手动微调过），不被手机端旧缓存覆盖；手机未来重新推导的新画像（derivedAt 更大）仍可正常接管
+        const prevProfile = prevRec?.proactiveProfile || null;
+        const keepPrevProfile = !!(prevProfile && (
+            Number(prevProfile.derivedAt || 0) > Number(proactiveProfile?.derivedAt || 0)
+            || (!proactiveProfile && prevProfile.source === 'manual_override')
+        ));
+        const mergedProfile = keepPrevProfile ? prevProfile : (proactiveProfile || null);
+        const mergedLifeState = lifeState && typeof lifeState === 'object'
+            ? (keepPrevProfile ? { ...lifeState, proactiveProfile: mergedProfile } : lifeState)
+            : (keepPrevProfile ? { proactiveProfile: mergedProfile } : {});
         await proactive.upsert({
             inboxId, userId: String(userId), charId: String(charId),
             mode: mode === 'interval' ? 'interval' : 'impulse',
             interval: interval ?? 60, intervalUnit: intervalUnit || 'minutes', probability: probability || 'medium',
-            promptTemplate, proactiveProfile: proactiveProfile || null, lifeState: lifeState || {},
+            promptTemplate, proactiveProfile: mergedProfile, lifeState: mergedLifeState,
             intensity: intensity || 'normal', proactiveBias: proactiveBias || 0,
             recentMessages: merged.recentMessages,
             aiSettings, quietHours: quietHours || null,
